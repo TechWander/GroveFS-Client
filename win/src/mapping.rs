@@ -82,6 +82,11 @@ pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 pub const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003Au32 as i32;
 pub const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2u32 as i32;
+/// `STATUS_BAD_NETWORK_PATH` — the request reached a server that could not
+/// route it to anything. Win32 shows it as `ERROR_BAD_NETPATH` (53), "the
+/// network path was not found", which is the honest thing for a drive letter
+/// whose view currently has no reachable home instance.
+pub const STATUS_BAD_NETWORK_PATH: i32 = 0xC000_00BEu32 as i32;
 pub const STATUS_INTERNAL_ERROR: i32 = 0xC000_00E9u32 as i32;
 pub const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101u32 as i32;
 
@@ -194,6 +199,11 @@ pub fn meta_err_to_status(e: MetaError) -> i32 {
         MetaError::OpNotPermitted => STATUS_ACCESS_DENIED,
         MetaError::BadParentCycle => STATUS_UNSUCCESSFUL,
         MetaError::Db(_) => STATUS_INTERNAL_ERROR,
+        // A shard routing refusal is not a volume fault: nothing on the
+        // filesystem is wrong, the path to a serving instance is. Naming it
+        // `STATUS_INTERNAL_ERROR` alongside `Db` would send an operator to the
+        // wrong log.
+        MetaError::Shard(_) => STATUS_BAD_NETWORK_PATH,
     }
 }
 
@@ -343,6 +353,10 @@ mod tests {
             meta_err_to_status(MetaError::Db("x".into())),
             STATUS_INTERNAL_ERROR
         );
+        assert_eq!(
+            meta_err_to_status(MetaError::Shard("x".into())),
+            STATUS_BAD_NETWORK_PATH
+        );
         // the status values are negative i32 (high bit set), as NTSTATUS requires
         const { assert!(STATUS_OBJECT_NAME_NOT_FOUND < 0) };
     }
@@ -375,5 +389,6 @@ mod tests {
         assert_eq!(STATUS_INVALID_DEVICE_REQUEST, -1073741808i32); // 0xC0000010
         assert_eq!(STATUS_OBJECT_NAME_NOT_FOUND, -1073741772i32); // 0xC0000034
         assert_eq!(STATUS_ACCESS_DENIED, -1073741790i32); // 0xC0000022
+        assert_eq!(STATUS_BAD_NETWORK_PATH, -1073741634i32); // 0xC00000BE
     }
 }
