@@ -1,48 +1,53 @@
 grovefs-client prebuilt clients
-built: 2026-11-26
+built: 2026-11-30
 host: Linux 5.4.0-216-generic x86_64
 rustc: rustc 1.99.0 (b940084d7 2026-09-28)
 cargo: cargo 1.99.0 (5f94df478 2026-08-27)
-source: grovefs-client bb76a9f (feat(client) commit; the two binaries,
-        SHA256SUMS.txt and this file are the release artifacts in this drop)
-        against sibling grovefs kernel at 87fc57e (master; the audit of
-        f435975..87fc57e - 27 kernel commits - touched nothing on the
-        client-shared surface: src/remote/**, fs_impl, layout, manager,
-        and the M_OPEN ack region is byte-for-byte unchanged, so there
-        was no protocol adaptation due in this drop)
+source: grovefs-client 678ed7b (fix(维度1/mid-op 重定向的错误语义): MetaError
+        新增 Shard 变体后补 Windows 侧映射; the two binaries, SHA256SUMS.txt
+        and this file are the release artifacts in this drop)
+        against sibling grovefs kernel at 330fffd (master; the audit of
+        87fc57e..330fffd - 50 kernel commits - touches src/remote/** only
+        (+8887/-617 over five files: meta.rs, meta/epoll.rs,
+        meta/server_ext.rs, meta/shard.rs, server.rs); fs_impl, layout and
+        manager are untouched, and this time there IS a protocol delta:
+        E_SHARD went from "never produced server-side" to real)
 profile: release, lto=true, stripped
 grovefs-mac: Linux build, fuser pure-Rust mount (macOS build needs macFUSE 4.x)
 grovefs-win: Linux build, cfg(not(windows)) stub, no WinFsp FFI
-what changed vs the previous drop (a1f6edc @ kernel f435975):
-  * GROVEFS_API_KEY env fallback in BOTH shells: with --api-key left empty
-    the credential is read from the environment, the same entry shape as
-    `grovefs mount`, so a deployment can keep the secret out of ps and
-    shell history. argv still wins when the flag is given.
-  * grovefs-mac --layout FILE: the presentation lens (grovefs::layout::
-    LayoutMeta, the same rules file and semantics as the kernel mount's
-    --layout) now wraps the remote meta chain for THIS mount only -
-    hide/only/map/link reshape only what this client sees, writes through
-    the lens land on the real entries, the stored tree and every other
-    mount are untouched. The mount banner reports the parsed rule counts.
-    grovefs-win deliberately does NOT carry --layout yet: WinFsp breaks
-    names as \path\to\name, the lens path space differs, and no claim is
-    made without real-machine verification.
+what changed vs the previous drop (bb76a9f @ kernel 87fc57e):
+  * the wire: E_SHARD (11) is now really produced server-side - the server
+    answers M_OPEN with it (carrying the home address) when the view lives
+    on another instance, and sends it mid-op when it stops serving a view.
+    The kernel's client library follows the redirect inside round_trip and
+    decodes a redirect-without-address as the routing failure
+    MetaError::Shard; BOTH shells inherit all of that unchanged via the
+    path dependency on ../../grovefs (grovefs 1a427ac/eb1b904 + the
+    client-library half of the shard series).
+  * grovefs-win src/mapping.rs (678ed7b): MetaError::Shard(_) maps to
+    STATUS_BAD_NETWORK_PATH (0xC00000BE / -1073741634), the honest NTSTATUS
+    for "the name resolves elsewhere" - a sharded fleet now surfaces as a
+    routing status on Windows instead of a generic db fault.
+  * grovefs-mac needs no code change: the shell prints MetaError::Shard's
+    routing-failure sentence verbatim.
 regression: `cargo test --workspace` from this source tree: grovefs-mac
         9 tests and grovefs-win 19 tests (11 mapping + 7 roster/bootstrap
-        + 1 env-key precedence); the env fallback is asserted argv-wins,
-        and --layout is pinned as an optional path flag. Release help
-        (`--help` lists --layout and names the env fallback) and
-        `sha256sum -c SHA256SUMS.txt` were also checked for this drop.
-negative control (per binary CONTENT, not path/timestamp): the previous
-        drop's binaries carry neither "GROVEFS_API_KEY" nor "--layout";
-        this drop's grovefs-mac carries the "layout overlay" banner. A
-        cross-version check must grep these strings before trusting which
-        generation a binary belongs to.
-e2e: scratch stage /data/grovefs/.tmpedit/client_iter_20261126.sh against
-        a live manager+pair cluster: 23/23 - roster bootstrap read/write,
-        env RW key admitted by a --require-api-key pair (the gate is REAL:
-        mounting the same key at an ungated deployment is asserted to be
-        ignored), --layout hide/map, lens write lands on the real path
-        (kernel mount sees it), no-lens read-back, env RO key arrives as
-        ack byte [0] -> whole mount read-only, server-side EROFS keeps
-        the mount alive (refusal verified via kernel mount too).
+        + 1 env-key precedence; the Shard arm is pinned by two assertions
+        inside those counts, including known_status_codes_match_microsoft_
+        values holding -1073741634i32).
+negative control (per binary CONTENT, not path/timestamp): grovefs-mac
+        carries the err_from_code routing-failure sentence "check the
+        shard placement rows" (added to the kernel after 87fc57e); the
+        previous drop's binaries carry no such sentence. grovefs-win has
+        NO string trace of the mapping arm - a numeric NTSTATUS compiles
+        to immediates, and LTO drops err_from_code's sentence from the
+        remote-only dependency graph entirely - so its generation is
+        pinned by SHA256SUMS.txt plus the two mapping tests above, NOT by
+        a grep. Cross-version checks: grep grovefs-mac for the sentence;
+        for grovefs-win trust the hash + the test suite.
+e2e: sibling grovefs tree's `.build-bin/test_client.sh` (client binary =
+        this drop's grovefs-mac, sha256 f8dce12612543812...) against live
+        server pairs: 54 assertions, pass=54 fail=0 (log kept at grovefs
+        .build-bin/client_1130.out) - SQLite and PG control planes, one
+        tree two clients, unknown-view refusal, token gate, DAC gate,
+        view kinds (FORK structure / DERIVED read-only), API-key wire gate.
