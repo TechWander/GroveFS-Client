@@ -3,7 +3,7 @@ name = "grovefs-win"
 version = "0.1.0"
 edition = "2021"
 description = "Native Windows (WinFsp) client that mounts a GroveFS view as a drive letter"
-license = "MIT"
+license = "Apache-2.0"
 
 # Windows-only mount path, but the crate BUILDS AND TESTS on any host: the
 # WinFsp crates are target-gated (below) and the callback surface in `src/fs.rs`

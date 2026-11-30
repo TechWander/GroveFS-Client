@@ -3,7 +3,7 @@ name = "grovefs-mac"
 version = "0.1.0"
 edition = "2021"
 description = "Native macOS client that mounts a GroveFS view as a directory (macFUSE)"
-license = "MIT"
+license = "Apache-2.0"
 
 # The macOS mount path is the SAME `GroveFS` FUSE implementation the Linux
 # `grovefs mount` uses; only the kernel bridge host differs (macFUSE vs Linux
