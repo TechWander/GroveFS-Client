@@ -245,6 +245,23 @@ impl FileSystemContext for GroveWinFs {
         } else {
             // A fresh object: mint a uuid key, register the empty object with
             // the backend, and bind it to a new regular-file node.
+            //
+            // Object first, node second, because the two failure shapes are not
+            // symmetric. If the node call fails (name collision, meta-server
+            // error) what is left is an unreferenced zero-byte object: nothing in
+            // any tree names it, the application got its error, and an
+            // admin-run `gc --apply` reclaims it past the grace window. If the
+            // order were flipped, a failing object call would leave a node that
+            // DOES occupy the tree and DOES answer reads (an absent object reads
+            // as empty, see `read` below) while the application was told the
+            // create failed — a half-made file is a worse lie than a spare blob.
+            //
+            // Hence no `backend.remove(&key)` in this failure path, tempting as
+            // it looks: an Err out of `create_node` does not prove nothing was
+            // persisted (a request that timed out after the server applied it
+            // answers with an error too), and deleting on that assumption would
+            // pull the bytes out from under a real entry. Deletion is GC's job
+            // by the trait's own contract (`StorageBackend::remove`).
             let key: Arc<str> = self
                 .backend
                 .new_key(&uuid::Uuid::new_v4().simple().to_string())
