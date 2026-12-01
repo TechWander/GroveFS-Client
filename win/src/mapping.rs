@@ -26,12 +26,27 @@ pub const WIN_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 /// Convert Unix seconds to a WinFsp `FILETIME` (100-ns ticks since 1601). A
 /// non-positive timestamp (GroveFS uses 0 for "unknown") maps to 0 (null time),
 /// which WinFsp renders as "no timestamp".
+///
+/// Checked arithmetic, because every argument reaching it comes off the wire:
+/// [`node_attrs`] feeds `node.mtime`/`atime`/`ctime` straight into the
+/// `FileAttrs` a WinFsp callback returns. One absurd timestamp in a view — an
+/// `i64` `mtime` some other client wrote, or a source imported with a
+/// far-future stamp — would otherwise panic a debug build and silently wrap in a
+/// release one, and a panic on that leg takes the mount down with it. Saturating
+/// keeps the entry, its name and its size correct and only the date
+/// nonsensical, which is what the stored value already is. The multiply happens
+/// in `u64`, not `i64`: the FILETIME space is what WinFsp indexes, and clamping
+/// to the `i64` ceiling would push the top of a legal round trip
+/// (`filetime_to_unix_secs` → `set_basic_info` → back here) onto the sentinel
+/// for no benefit.
 pub fn unix_secs_to_filetime(t: i64) -> u64 {
     if t <= 0 {
-        0
-    } else {
-        (t + WIN_EPOCH_OFFSET_SECS) as u64 * 10_000_000
+        return 0;
     }
+    t.checked_add(WIN_EPOCH_OFFSET_SECS)
+        .and_then(|secs| u64::try_from(secs).ok())
+        .and_then(|secs| secs.checked_mul(10_000_000))
+        .unwrap_or(u64::MAX)
 }
 
 /// Inverse of [`unix_secs_to_filetime`]: a `FILETIME` back to Unix seconds. A
@@ -399,6 +414,28 @@ mod tests {
             nlink: 2,
             size,
         }
+    }
+
+    #[test]
+    fn an_absurd_timestamp_saturates_instead_of_breaking_the_mount() {
+        // The two operations that used to be unguarded: `+` and `*`.
+        assert_eq!(unix_secs_to_filetime(i64::MAX), u64::MAX);
+        assert_eq!(unix_secs_to_filetime(i64::MAX / 2), u64::MAX);
+        // A legitimate far-future date still converts exactly.
+        assert_eq!(
+            unix_secs_to_filetime(4_000_000_000),
+            (4_000_000_000 + WIN_EPOCH_OFFSET_SECS) as u64 * 10_000_000
+        );
+        // The inverse leg is exact at the extreme: the top FILETIME converts down
+        // to a Unix second that converts back to the largest whole tick count,
+        // so nothing that the unchecked version handled without overflow got
+        // worse in the process. (Multiplying in `i64` here would clamp this to
+        // `u64::MAX` instead — a legal date silently turned into the sentinel.)
+        let top = filetime_to_unix_secs(u64::MAX);
+        assert_eq!(
+            unix_secs_to_filetime(top),
+            u64::MAX / 10_000_000 * 10_000_000
+        );
     }
 
     #[test]
