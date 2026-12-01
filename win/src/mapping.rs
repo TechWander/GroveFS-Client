@@ -389,6 +389,28 @@ pub fn refuse_mutation(read_only: bool, content_ro: bool, m: Mutation) -> Option
     }
 }
 
+// ---- data-plane errors (what a backend failure means to the application) --
+
+/// Does this data-server error mean "the object was never written", i.e. is
+/// there nothing on that key at all?
+///
+/// GroveFS does not materialize an object when it creates a file: the node is
+/// written first and the bytes appear on the first write or truncate. The kernel
+/// mount leans on exactly that (`fs_impl.rs`'s `read`: "an ABSENT object is an
+/// EMPTY one — the same answer `getattr` already gives", and its `fsync` answers
+/// the same kind with `reply.ok()`), so a view legitimately contains nodes whose
+/// `data_ref` names nothing yet — a file another client `touch`ed and never wrote
+/// is the everyday case. Over this mount such a file has to read as empty and
+/// flush as done, not fail.
+///
+/// `NotFound` is the only kind that qualifies. Every other error (permission,
+/// transport, `EIO` from a worker panic) must still reach the application, or a
+/// real failure would be indistinguishable from an empty file — which is the same
+/// reason the kernel side matches the kind instead of swallowing the error.
+pub fn object_never_written(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,6 +458,22 @@ mod tests {
             unix_secs_to_filetime(top),
             u64::MAX / 10_000_000 * 10_000_000
         );
+    }
+
+    #[test]
+    fn only_a_missing_object_reads_as_nothing_written() {
+        use std::io::Error;
+        // ENOENT: the node exists, the bytes were never written.
+        assert!(object_never_written(&Error::from_raw_os_error(2)));
+        // EPERM, EIO, EACCES are real failures — a file that cannot be served
+        // must not silently hand the application an empty read or a clean flush.
+        for code in [1, 5, 13] {
+            assert!(
+                !object_never_written(&Error::from_raw_os_error(code)),
+                "errno {code} has to stay an error"
+            );
+        }
+        assert!(!object_never_written(&Error::other("connection closed")));
     }
 
     #[test]

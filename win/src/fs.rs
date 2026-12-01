@@ -265,10 +265,16 @@ impl FileSystemContext for GroveWinFs {
 
     fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<u32> {
         let key = context.data_key()?;
-        let data = self
-            .backend
-            .read(key, offset, buffer.len())
-            .map_err(FspError::from)?;
+        let data = match self.backend.read(key, offset, buffer.len()) {
+            Ok(d) => d,
+            // A node can name an object nobody has written yet — GroveFS creates
+            // the node first and lets the first write materialize the bytes, so a
+            // file another client `touch`ed is legitimately empty here. Answer it
+            // as end-of-file, which is what the kernel mount answers it as; any
+            // other backend failure still has to reach the application.
+            Err(e) if mapping::object_never_written(&e) => Vec::new(),
+            Err(e) => return Err(FspError::from(e)),
+        };
         let n = data.len().min(buffer.len());
         buffer[..n].copy_from_slice(&data[..n]);
         Ok(n as u32)
@@ -437,7 +443,14 @@ impl FileSystemContext for GroveWinFs {
     fn flush(&self, context: Option<&Self::FileContext>, _file_info: &mut FileInfo) -> Result<()> {
         if let Some(ctx) = context {
             if let Ok(key) = ctx.data_key() {
-                self.backend.fsync(key).map_err(FspError::from)?;
+                // No object means nothing was ever written, which means the flush
+                // has already succeeded — the same verdict the kernel mount's
+                // `fsync` gives an absent object. Every other error still fails.
+                if let Err(e) = self.backend.fsync(key) {
+                    if !mapping::object_never_written(&e) {
+                        return Err(FspError::from(e));
+                    }
+                }
             }
         }
         Ok(())
