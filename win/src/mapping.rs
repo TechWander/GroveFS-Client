@@ -145,6 +145,53 @@ pub fn parent_ino(meta: &dyn MetaProvider, parts: &[String]) -> Option<i64> {
     Some(resolve(meta, &parts[..parts.len() - 1])?.id)
 }
 
+/// Match a directory entry against the Win32 search pattern the application
+/// handed to `FindFirstFile`/`FindNextFile`.
+///
+/// `read_directory` receives this pattern, and nothing above us filters the
+/// entries we write into the buffer: a `\*.txt` query would otherwise come back
+/// as the whole directory. `None` and `"*"` mean "everything"; `*` matches any
+/// run of characters (including none), `?` exactly one. Matching is
+/// case-insensitive, because NTFS name matching is.
+///
+/// Two Win32 quirks we deliberately do NOT carry over: 8.3 short-name matching
+/// (GroveFS has no short names) and the "`file.txt` also matches
+/// `file.txtw`" legacy rule. Names here are POSIX names, so `*.txt` means
+/// exactly what it says.
+pub fn name_matches(pattern: Option<&str>, name: &str) -> bool {
+    let Some(pattern) = pattern else {
+        return true;
+    };
+    if pattern == "*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    // Classic two-pointer wildcard walk with one backtrack point per `*`.
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut resume = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            // Take the `*`, remember where to resume if the tail stops matching.
+            star = Some(pi);
+            pi += 1;
+            resume = ni;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            resume += 1;
+            ni = resume;
+        } else {
+            return false;
+        }
+    }
+    // A trailing run of `*` may match the empty remainder.
+    p[pi..].iter().all(|c| *c == '*')
+}
+
 // ---- NodeInfo → the integers WinFsp wants --------------------------------
 
 /// The plain-integer projection of a GroveFS node onto WinFsp's file-info
@@ -280,6 +327,33 @@ mod tests {
             nlink: 2,
             size,
         }
+    }
+
+    #[test]
+    fn a_directory_pattern_filters_the_enumeration() {
+        assert!(name_matches(None, "anything"));
+        assert!(name_matches(Some("*"), "anything"));
+        assert!(name_matches(Some("*.txt"), "notes.TXT"), "case-insensitive");
+        assert!(!name_matches(Some("*.txt"), "notes.md"));
+        assert!(name_matches(Some("a?c"), "ABC"));
+        assert!(!name_matches(Some("a?c"), "ac"), "`?` needs a real character");
+        assert!(name_matches(Some("readme"), "README"));
+        assert!(name_matches(Some("*.tar.gz"), "a.tar.gz"));
+        assert!(!name_matches(Some("*.gz"), "gz"), "the dot is literal");
+        assert!(name_matches(Some("*"), ""), "a `*` even matches an empty name");
+        assert!(
+            name_matches(Some("a*b*c"), "abc"),
+            "adjacent `*` may both match nothing"
+        );
+        assert!(!name_matches(Some("a*b*c"), "ab"), "the literal tail must land");
+        // A pattern with no `*` that runs out mid-name: this is the branch the
+        // `*.txt` refusals above never reach, because a `*` always backtracks
+        // to the end instead.
+        assert!(
+            !name_matches(Some("abc"), "abcd"),
+            "a literal pattern must not match a longer name"
+        );
+        assert!(!name_matches(Some("a?c"), "abcd"), "`?` fills exactly one slot");
     }
 
     #[test]

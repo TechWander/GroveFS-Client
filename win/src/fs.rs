@@ -88,6 +88,13 @@ impl GroveWinFs {
         mapping::resolve(&*self.meta, &Self::parts(name))
     }
 
+    /// A directory search pattern (`\*.txt`) as a `String`. Same UTF-16 → UTF-8
+    /// conversion the path helpers use; the matching itself is host-tested in
+    /// [`mapping::name_matches`].
+    fn pattern_text(name: &U16CStr) -> String {
+        name.to_string_lossy().into_owned()
+    }
+
     /// Copy a node's WinFsp-facing integers into a `FileInfo`.
     fn fill(node: &NodeInfo, fi: &mut FileInfo) {
         let a = mapping::node_attrs(node);
@@ -304,15 +311,22 @@ impl FileSystemContext for GroveWinFs {
     fn read_directory(
         &self,
         context: &Self::FileContext,
-        _pattern: Option<&U16CStr>,
+        pattern: Option<&U16CStr>,
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> Result<u32> {
         // First call of an enumeration (no marker yet): rebuild the listing
         // into the driver-managed buffer. Later calls just drain from `marker`.
         if marker.is_none() {
+            // We are the ones who have to honour the pattern: the entries we
+            // write here are what the application gets back, so ignoring it
+            // turned `FindFirstFile("*.txt")` into a full directory dump.
+            let pattern = pattern.map(Self::pattern_text);
             let lock = context.dirbuffer.acquire(true, None)?;
             for node in self.meta.readdir(context.ino) {
+                if !mapping::name_matches(pattern.as_deref(), &node.name) {
+                    continue;
+                }
                 // 255 = the crate's default DirInfo name-buffer size; the const
                 // generic does not participate in inference and must be pinned.
                 let mut di = DirInfo::<255>::new();
