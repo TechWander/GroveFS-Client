@@ -3,106 +3,140 @@ built: 2026-12-01
 host: Linux 5.4.0-216-generic x86_64
 rustc: rustc 1.99.0 (b940084d7 2026-09-28)
 cargo: cargo 1.99.0 (5f94df478 2026-08-27)
-source: grovefs-client e38d79c (docs(client): 三份文档跟上这九笔改动后的
-        能力面、边界与计数; 678ed7b..e38d79c is 13 commits, ten of them
-        one review round - 39ea8dd rename passthrough, 0c2576e
-        search-pattern filtering, fb5422d symlink presentation,
-        196768b style, 419de82 win CLI capability parity, 591fab5 checked
-        timestamps, c566218 mac unmount report, 0241755
-        never-materialized object reads as EOF, a83b918 + e38d79c docs -
-        and the other three 10aa69e (bilingual README rewrite),
-        d191f3d (license metadata) and e9d7bee (the previous dist drop,
-        which shipped the 678ed7b binaries); the two binaries,
-        SHA256SUMS.txt and this file are the release artifacts here)
-        against sibling grovefs kernel at 07abe7d (master; the audit of
-        330fffd..07abe7d - 32 kernel commits - reaches these shells
-        through exactly two client-linked files: src/remote/client.rs
-        +46/-12 and src/backend/mod.rs +89/-0, plus src/remote/meta.rs
-        making E_SHARD pub (no behaviour change). Everything else in
-        that range is server-side (HA peer auth, OP_TRUNC frame decode,
-        byte-range lock release, GC fail-closed, sharded fsync, apikey
-        TTL parsing, import pruning) and cannot be observed from a
-        client binary. NO wire change: M_OPEN's ack layout is
-        untouched across this range, so this drop still talks to
-        servers built at 330fffd and at 07abe7d alike)
+source: grovefs-client 1b364cb (perf(win): rename 的两级父目录改成一趟共享前缀
+        走查; ff605e2..1b364cb is ONE commit, and it changes only code behind
+        `#[cfg(windows)]` plus the two doc counters - see the grovefs-win note
+        below for what that means for the shipped stub)
+        against sibling grovefs kernel at a2f3588 (master; 07abe7d..a2f3588 is
+        three commits - d552fce clippy cleanup, a7b33af the handshake-error
+        rewrite, a2f3588 docs - and exactly ONE file in that range reaches a
+        client binary: src/remote/meta.rs. src/apikeys.rs and src/gc.rs are
+        `#[cfg(feature = "native")]` (src/lib.rs:25 / :50) and
+        src/remote/meta/epoll.rs is `all(feature = "native", target_os =
+        "linux")` (src/remote/meta.rs:2097), so a `remote-only` build never
+        compiles them - verified by grep, not by inference. NO wire change: the
+        M_OPEN ack layout is untouched (a7b33af changed only the two error
+        STRINGS raised when the client-side parse of that ack comes up short),
+        and it is byte-for-byte the layout the previous drop was measured
+        against on servers at 330fffd and 07abe7d, so this build still talks to
+        servers of either generation alike)
 profile: release, lto=true, stripped
 grovefs-mac: Linux build, fuser pure-Rust mount (macOS build needs macFUSE 4.x)
 grovefs-win: Linux build, cfg(not(windows)) stub, no WinFsp FFI
-what changed vs the previous drop (678ed7b @ kernel 330fffd):
-  * BOTH shells inherit the kernel's parallel-large-read fix (0fa72db):
-    RemoteBackend::read_chunked used to hand back `nslices * READ_CHUNK`
-    bytes when the requested range ran past EOF, so a client-side read
-    over the end of a file got a tail of bytes that do not exist on the
-    server. It now trims to the high-water mark of bytes actually
-    reached (max, not sum - a short slice in the middle is a hole, not a
-    cutoff - and an empty slice proves nothing). Pinned kernel-side by
-    grovefs 0fa72db's `remote_chunked_read_past_eof_reports_the_true_
-    length`; note the chunked path only engages at >= READ_CHUNK (1 MiB,
-    client.rs:40), and every file the board below touches is far smaller,
-    so that run does NOT assert this fix - it is inherited by link, not
-    by observation, in this drop.
-  * grovefs-win CLI (419de82): it now accepts `--layout FILE`,
-    `--no-cache` and `--cache-ttl SECS`, so the Windows shell parses the
-    same flag set as the mac shell and the kernel mount. The stub in
-    this drop therefore prints them in `--help`; the previous drop's
-    rejected `--layout` as an unknown argument.
-  * grovefs-win mount semantics, SOURCE ONLY - not exercisable here:
-    rename passes the caller's replace_if_exists through to the
-    backend's noreplace flag (39ea8dd), read_directory filters entries
-    by the Win32 search pattern (0c2576e), symlink nodes are presented
-    as the entry they name instead of an empty unopenable file
-    (fb5422d), absurd timestamps saturate instead of panicking the
-    driver callback (591fab5), and a node whose object was never
-    materialized reads as EOF / flushes clean instead of answering an
-    I/O error (0241755). This host has no Windows and no WinFsp, so
-    these rest on the Linux-side mapping tests plus the offline
-    x86_64-pc-windows-gnu type gate - see the two probe notes below.
-  * grovefs-mac (c566218): a refused unmount on Ctrl-C is no longer
-    swallowed - the handler prints "unmount on Ctrl-C FAILED: ..." with
-    the mount point it could not release and the diskutil remedy. The
-    mount itself behaves identically; only the failure report is new,
-    and on Linux (where this binary is mounted for the board) the
-    unmounter path taken is fuser's, so the string is present but the
-    macFUSE-specific refusal it was written for cannot be reproduced.
-regression: `cargo test --workspace` from this source tree: grovefs-mac
-        9 tests and grovefs-win 26 tests (17 mapping + 7 roster/bootstrap
-        + 1 env-key precedence + 1 cache/lens CLI contract; the new
-        behaviours are pinned inside those counts by
+what changed vs the previous drop (ff605e2, built from e38d79c @ kernel 07abe7d):
+  * BOTH shells inherit the kernel's rewritten M_OPEN handshake refusals
+    (grovefs a7b33af). When the ack comes up short the message now names which
+    side is behind and what to do, instead of the old bare "client and server
+    builds must match":
+      meta-server handshake ack is missing the capability flags — this client
+      is newer than the meta-server: upgrade the meta-server, or mount with a
+      client of that server's own generation
+      meta-server handshake ack is missing the view-definition tail — this
+      client is newer than the meta-server: upgrade the meta-server, or mount
+      with a client of that server's own generation
+    The direction is not a guess: a server of this generation writes the three
+    capability bytes AND the three tail fields unconditionally
+    (remote/meta/server_ext.rs:7702-7705, the single ack assembly point), so a
+    short ack can only mean the server predates the client. Kernel-side the
+    wording is pinned by a7b33af's
+    `a_short_handshake_ack_names_the_side_to_upgrade`. Behaviour is unchanged -
+    same fail-fast at the same place - so nothing here alters a mount that
+    succeeds today.
+  * grovefs-win mount semantics, SOURCE ONLY - not exercisable here: `rename`
+    now resolves both parents in one shared-prefix walk
+    (`mapping::resolve_parents`), so a move inside one directory sends its
+    `\dir\dir\dir` chain to the meta-server once instead of twice (three
+    parent components: 6 lookups -> 3; a fork to a sibling: 5 -> 4; a rename in
+    the view root: 0 -> 0). Pinned win-side by
+    `rename_walks_the_shared_parent_only_once`, which asserts the answer is
+    WORD-FOR-WORD what two `parent_ino` calls give for five path pairs AND
+    counts the RPCs. What is NOT fixed, and still stated in win/README.md's v1
+    scope: the per-component walk is still not atomic against a peer's
+    concurrent rename, and a deep path is still N round trips - closing that
+    needs a server-side batched-resolve op (a protocol change) or a client
+    cache with invalidation safety.
+  * grovefs-win's SHIPPED BYTES are identical to the previous drop
+    (c5e53ab13e6e4bf9...). The changed code is behind `#[cfg(windows)]` and
+    never compiles into a Linux `cfg(not(windows))` stub, so this drop's win
+    generation is pinned by source coordinates + the mapping test + the
+    offline `x86_64-pc-windows-gnu` gate, NOT by SHA256SUMS and NOT by any
+    grep. That is the same honest limitation the previous drop recorded, and
+    the probe table below restates it with numbers.
+regression: `cargo test --release --workspace` from this source tree:
+        grovefs-mac 9 tests and grovefs-win 27 tests (18 mapping + 7
+        roster/bootstrap + 1 env-key precedence + 1 cache/lens CLI contract;
+        the new behaviour is pinned inside those counts by
+        rename_walks_the_shared_parent_only_once, alongside
         a_rename_that_may_not_replace_reaches_the_backend_as_noreplace,
         a_directory_pattern_filters_the_enumeration,
         a_symlink_is_presented_as_the_entry_it_names,
         a_broken_or_looping_link_is_not_a_file,
         an_absurd_timestamp_saturates_instead_of_breaking_the_mount and
-        only_a_missing_object_reads_as_nothing_written). Host clippy and
+        only_a_missing_object_reads_as_nothing_written). Host clippy
+        (`--workspace --all-targets -- -D warnings`) and
         `cargo clippy -p grovefs-win --target x86_64-pc-windows-gnu
-        --all-targets -- -D warnings` both clean (the latter through
-        win/vendor/winfsp-api-mirror as a temporary workspace patch;
-        Cargo.toml and Cargo.lock are NOT part of this drop).
-negative control (per binary CONTENT, not path/timestamp): grovefs-mac
-        carries the new handler sentence "unmount on Ctrl-C FAILED" -
-        0 hits in the previous drop's binary, 1 here; it still carries
-        the two probes from the drop before that ("view-definition
-        tail", "check the shard placement rows"), so this drop does not
-        silently regress the M_OPEN tail parse or the E_SHARD routing
-        sentence. grovefs-win carries "--cache-ttl" help text
-        ("WinFsp may cache") and "Presentation overlay" - both 0 in the
-        previous drop, 1 here - which pins its CLI half. Its MOUNT half
-        has NO string trace: the changed code is behind `#[cfg(windows)]`
-        and never compiles into a Linux stub, so that generation is
-        pinned by SHA256SUMS.txt plus the mapping tests above, NOT by a
-        grep. Cross-version checks: grep grovefs-mac for the handler
-        sentence, grovefs-win for "WinFsp may cache"; for the win mount
-        behaviour trust the hash + the test suite.
-e2e: sibling grovefs tree's `.build-bin/test_client.sh` (client binary =
-        this drop's grovefs-mac, sha256 6f1655bf999c88c6...) against live
-        server pairs built from kernel 07abe7d: 54 assertions,
-        pass=54 fail=0 (log kept at grovefs .build-bin/client_1201.out)
-        - SQLite and PG control planes, one tree two clients, unknown-view
-        refusal, token gate, DAC gate, view kinds (FORK structure /
-        DERIVED read-only), API-key wire gate, manager roster bootstrap.
-        One sub-assertion self-skipped in that run, as designed: the
-        PRE-DAC negative control needs PRE_DAC_REV pointing at a client
-        revision from before the DAC handshake, which was not set, so
-        section E proved the ADMIT half (capability latched from M_OPEN,
-        content round-trips, ungated pair still mounts) but not the
-        "old client is refused" half.
+        --all-targets -- -D warnings` are both clean (the latter through
+        win/vendor/winfsp-api-mirror as a temporary WORKSPACE-ROOT patch;
+        Cargo.toml and Cargo.lock are NOT part of this drop, and the gate was
+        proven live by injecting a syntax error into fs.rs and watching that
+        target turn red).
+negative control (per binary CONTENT, not path/timestamp), previous drop ->
+        this drop:
+  grovefs-mac  "view-definition tail"          1 -> 1   (still parses the tail)
+  grovefs-mac  "check the shard placement rows" 1 -> 1   (still follows E_SHARD)
+  grovefs-mac  "unmount on Ctrl-C FAILED"       1 -> 1   (still reports a
+                                                          refused unmount)
+  grovefs-mac  "builds must match"              1 -> 0   (old handshake wording
+                                                          is gone)
+  grovefs-mac  "newer than the meta-server"     0 -> 1   (this generation)
+  grovefs-win  "WinFsp may cache"               1 -> 1   (CLI half: parses
+                                                          --layout/--no-cache/
+                                                          --cache-ttl)
+  grovefs-win  meta-handshake strings           0 -> 0   (the Linux stub never
+                                                          carried them, so the
+                                                          win MOUNT half has no
+                                                          string trace in any
+                                                          drop)
+        Cross-version checks: grep grovefs-mac for
+        "newer than the meta-server" (= 1 from this drop on) and
+        "builds must match" (= 0 from this drop on, 1 before); grep
+        grovefs-win for "WinFsp may cache". For the win mount behaviour trust
+        the source coordinate 1b364cb + the 27-test suite, not the hash.
+e2e: two runs, in this order, because `dist/` is rebuilt AFTER the board:
+        1. full board `FEATURES_TREEDB=1 .build-bin/run_all.sh` in the sibling
+        grovefs tree -> GREEN, 48 PASS / 0 FAIL / 1 INFO (bench), logs at
+        grovefs .build-bin/logs/20261201-144005. Its client section ran with
+        the PREVIOUS drop's grovefs-mac (6f1655bf...) against servers built
+        from a grovefs worktree already carrying a7b33af's code (committed
+        only afterwards), and produced pass=56 fail=0 - that run is where the
+        54->56 restated in grovefs docs/docs.html §15 came from.
+        2. this drop's binaries were then built (grovefs-mac 8fa36507...,
+        grovefs-win bit-identical) and `.build-bin/test_client.sh` was re-run
+        standalone against the same server build (nothing but .md/.html moved
+        between the two runs): pass=56 fail=0, log kept at grovefs
+        .tmpedit/client_newdrop_1201.log. Both runs cover SQLite and PG control
+        planes, one tree two clients, unknown-view refusal, token gate, DAC
+        gate, view kinds (FORK structure / DERIVED read-only), API-key wire
+        gate and manager roster bootstrap.
+        The DAC gate now carries a REAL negative control, and it runs by
+        default: section E used to depend on a hand-exported $PRE_DAC_REV that
+        the board never sets, so "an old client is refused" was permanently
+        SKIP - the gate had a positive proof and no counter-proof. The harness
+        now discovers the pre-DAC build itself, newest-first over the
+        `dist/grovefs-mac` history, by CONTENT (first revision whose binary
+        lacks the "view-definition tail" probe) and asserts both halves: the
+        old binary MUST mount a pair with no gate and read its content back
+        (otherwise a client too ancient to speak to this kernel would be read
+        as "the gate works", forever), and the SAME binary MUST be refused by
+        the gated data plane. Measured, both runs: pre-DAC client
+        9f1f44f6ca40377e3032238be6b41a2f8d24e5f9 (sha256 da8f2cfd4c71c9cb...),
+        both halves OK, and the refusal verbatim - "grovefs-mac: data-server
+        requires a Data-Access Capability minted by this cluster's meta-server
+        (start that meta-server with the same --data-access-key, and mount
+        against it)". If no pre-DAC build is discoverable, or it cannot mount
+        the ungated pair either, the half reports SKIP rather than passing.
+        Known limit of that board run, unchanged from the previous drop: every
+        file it writes is far under READ_CHUNK (1 MiB, grovefs
+        src/remote/client.rs:40), so the chunked/parallel large-read path - and
+        with it grovefs 0fa72db's past-EOF length fix - is inherited by link,
+        not observed, in this drop.
