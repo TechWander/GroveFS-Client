@@ -119,8 +119,79 @@ pub fn path_parts(win_path: &str) -> Vec<String> {
 
 // ---- namespace resolution (MetaProvider, so no WinFsp types) -------------
 
+/// The most symlink hops a single path resolution will follow before it calls
+/// the chain a loop. Linux uses 40 (`MAXSYMLINKS`); a view is shallow by
+/// construction, and a smaller number just bounds the RPCs one `stat` can cost.
+pub const MAX_LINK_HOPS: u32 = 8;
+
+/// Split a symlink target into components. Unlike a Win32 path, a target is a
+/// POSIX path, so the separator is `/` (and `\` is a legal character in a name).
+fn link_parts(target: &str) -> Vec<&str> {
+    target.split('/').filter(|p| !p.is_empty()).collect()
+}
+
+/// Follow a node's symlink chain to the entry it actually names.
+///
+/// This volume does not implement reparse points (`main.rs` passes
+/// `reparse_points(false)`), so there is no way for a Windows application to
+/// ask for the link itself — every query it makes wants the target. Presenting
+/// the link as a plain, empty, unopenable file (what this used to do: a symlink
+/// has no `data_ref`, so `read` answered `STATUS_INVALID_DEVICE_REQUEST`) made
+/// those entries look like corrupt files. Following them is also exactly what
+/// the NT path parser does for a filesystem that reports no reparse point.
+///
+/// Targets resolve relative to the directory holding the link, `..` cannot walk
+/// above the view root, and a broken or looping chain answers `None` — which
+/// the caller renders as `STATUS_OBJECT_NAME_NOT_FOUND`, the same thing Windows
+/// reports for a link that points at nothing.
+pub fn deref(meta: &dyn MetaProvider, node: NodeInfo) -> Option<NodeInfo> {
+    let mut cur = node;
+    for _ in 0..MAX_LINK_HOPS {
+        if cur.kind != NodeKind::Symlink {
+            return Some(cur);
+        }
+        let target = cur.link_target.as_deref()?;
+        let parts = link_parts(target);
+        if parts.is_empty() {
+            return None; // an empty target names nothing
+        }
+        let mut parent = if target.starts_with('/') {
+            ROOT_INO
+        } else {
+            cur.parent_id
+        };
+        let mut next: Option<NodeInfo> = None;
+        for comp in parts {
+            match comp {
+                "." => continue,
+                ".." => {
+                    if parent != ROOT_INO {
+                        parent = meta.getattr(parent)?.parent_id;
+                    }
+                    next = meta.getattr(parent);
+                    continue;
+                }
+                _ => {}
+            }
+            let found = meta.lookup(parent, comp)?;
+            parent = found.id;
+            next = Some(found);
+        }
+        // A target made only of `.`/`..` names a directory rather than a leaf:
+        // the last place we were standing is the answer.
+        cur = match next {
+            Some(n) => n,
+            None => meta.getattr(parent)?,
+        };
+    }
+    None // the chain did not end inside the budget: a loop, not a file
+}
+
 /// Walk the view tree from the root along `parts`, returning the final node.
 /// An empty `parts` resolves to the root. `None` if any component is missing.
+///
+/// Every component, including the last, is reported as what it points at (see
+/// [`deref`]): a link in the middle of a path must be traversable as a directory.
 pub fn resolve(meta: &dyn MetaProvider, parts: &[String]) -> Option<NodeInfo> {
     if parts.is_empty() {
         return meta.getattr(ROOT_INO);
@@ -129,6 +200,7 @@ pub fn resolve(meta: &dyn MetaProvider, parts: &[String]) -> Option<NodeInfo> {
     let mut node = None;
     for comp in parts {
         let found = meta.lookup(parent, comp)?;
+        let found = deref(meta, found)?;
         parent = found.id;
         node = Some(found);
     }
@@ -494,5 +566,205 @@ mod tests {
         assert_eq!(STATUS_OBJECT_NAME_NOT_FOUND, -1073741772i32); // 0xC0000034
         assert_eq!(STATUS_ACCESS_DENIED, -1073741790i32); // 0xC0000022
         assert_eq!(STATUS_BAD_NETWORK_PATH, -1073741634i32); // 0xC00000BE
+    }
+
+    // ---- the symlink path (needs a provider, so here is a tiny one) -------
+
+    use grovefs::meta::{LockConflict, LockType};
+    use std::collections::HashMap;
+
+    /// Enough of [`MetaProvider`] to walk a tree. The mutating half is
+    /// `unimplemented!` on purpose: a resolution test must not be able to write,
+    /// and if one ever does, the panic names the test that tried.
+    struct Tree {
+        nodes: HashMap<i64, NodeInfo>,
+    }
+
+    impl Tree {
+        fn add(&mut self, id: i64, parent: i64, name: &str, kind: NodeKind, link: Option<&str>) {
+            let mut n = node(id, kind, 0o644, 7);
+            n.parent_id = parent;
+            n.name = name.to_string();
+            // Only a real file owns bytes here — exactly like the view tree.
+            n.data_ref = match kind {
+                NodeKind::Regular => Some(format!("k{id}")),
+                _ => None,
+            };
+            n.link_target = link.map(str::to_string);
+            self.nodes.insert(id, n);
+        }
+    }
+
+    impl MetaProvider for Tree {
+        fn lookup(&self, parent: i64, name: &str) -> Option<NodeInfo> {
+            self.nodes
+                .values()
+                .find(|n| n.parent_id == parent && n.name == name)
+                .cloned()
+        }
+        fn getattr(&self, ino: i64) -> Option<NodeInfo> {
+            self.nodes.get(&ino).cloned()
+        }
+        fn readdir(&self, parent: i64) -> Vec<NodeInfo> {
+            let mut v: Vec<NodeInfo> = self
+                .nodes
+                .values()
+                .filter(|n| n.parent_id == parent)
+                .cloned()
+                .collect();
+            v.sort_by_key(|n| n.id);
+            v
+        }
+        fn create_node(
+            &self,
+            _p: i64,
+            _n: &str,
+            _d: bool,
+            _r: Option<&str>,
+            _m: u32,
+            _u: u32,
+            _g: u32,
+        ) -> Result<i64, MetaError> {
+            unimplemented!("resolution tests do not write")
+        }
+        fn create_symlink(
+            &self,
+            _p: i64,
+            _n: &str,
+            _t: &str,
+            _u: u32,
+            _g: u32,
+        ) -> Result<i64, MetaError> {
+            unimplemented!("resolution tests do not write")
+        }
+        fn link_node(&self, _i: i64, _p: i64, _n: &str) -> Result<i64, MetaError> {
+            unimplemented!("resolution tests do not write")
+        }
+        fn unlink(&self, _p: i64, _n: &str) -> Result<Option<String>, MetaError> {
+            unimplemented!("resolution tests do not write")
+        }
+        fn rename(
+            &self,
+            _p: i64,
+            _n: &str,
+            _q: i64,
+            _m: &str,
+            _r: bool,
+        ) -> Result<Option<String>, MetaError> {
+            unimplemented!("resolution tests do not write")
+        }
+        fn set_mode(&self, _i: i64, _m: u32) {
+            unimplemented!("resolution tests do not write")
+        }
+        fn set_uid_gid(&self, _i: i64, _u: u32, _g: u32) {
+            unimplemented!("resolution tests do not write")
+        }
+        fn set_times(&self, _i: i64, _a: Option<i64>, _m: Option<i64>) {
+            unimplemented!("resolution tests do not write")
+        }
+        fn touch_mtime(&self, _i: i64) {
+            unimplemented!("resolution tests do not write")
+        }
+        fn lock_op(
+            &self,
+            _i: i64,
+            _o: u64,
+            _s: u64,
+            _e: u64,
+            _t: LockType,
+            _p: u32,
+            _sid: u64,
+        ) -> Result<Option<LockConflict>, MetaError> {
+            unimplemented!("resolution tests do not lock")
+        }
+        fn get_lock(
+            &self,
+            _i: i64,
+            _o: u64,
+            _s: u64,
+            _e: u64,
+            _t: LockType,
+        ) -> Option<LockConflict> {
+            unimplemented!("resolution tests do not lock")
+        }
+        fn release_locks_of_owner(&self, _o: u64) {
+            unimplemented!("resolution tests do not lock")
+        }
+        fn renew_locks(&self, _sid: u64) {
+            unimplemented!("resolution tests do not lock")
+        }
+    }
+
+    /// `a/f.txt`, and links that are relative, absolute, chained, self-referential,
+    /// broken, `.`-shaped, and one that tries to walk out of the volume.
+    fn linked() -> Tree {
+        let mut t = Tree {
+            nodes: HashMap::new(),
+        };
+        t.add(ROOT_INO, ROOT_INO, "", NodeKind::Dir, None);
+        t.add(2, ROOT_INO, "a", NodeKind::Dir, None);
+        t.add(3, 2, "f.txt", NodeKind::Regular, None);
+        t.add(4, ROOT_INO, "l", NodeKind::Symlink, Some("a/f.txt"));
+        t.add(5, ROOT_INO, "gone", NodeKind::Symlink, Some("nope"));
+        t.add(6, ROOT_INO, "chain", NodeKind::Symlink, Some("l"));
+        t.add(7, ROOT_INO, "abs", NodeKind::Symlink, Some("/a/f.txt"));
+        t.add(8, ROOT_INO, "up", NodeKind::Symlink, Some("a/../a/f.txt"));
+        t.add(9, 2, "here", NodeKind::Symlink, Some("."));
+        t.add(10, ROOT_INO, "loop", NodeKind::Symlink, Some("loop"));
+        t.add(11, ROOT_INO, "out", NodeKind::Symlink, Some("../../etc/passwd"));
+        t
+    }
+
+    fn parts(p: &[&str]) -> Vec<String> {
+        p.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_symlink_is_presented_as_the_entry_it_names() {
+        let t = linked();
+        let n = resolve(&t, &parts(&["l"])).expect("a relative link resolves");
+        assert_eq!(n.kind, NodeKind::Regular);
+        assert_eq!(n.id, 3);
+        assert_eq!(
+            n.data_ref.as_deref(),
+            Some("k3"),
+            "so the handle behind it has a key to read"
+        );
+        // Absolute, chained and `..`-bearing targets all land on the same file.
+        assert_eq!(resolve(&t, &parts(&["abs"])).map(|n| n.id), Some(3));
+        assert_eq!(resolve(&t, &parts(&["chain"])).map(|n| n.id), Some(3));
+        assert_eq!(resolve(&t, &parts(&["up"])).map(|n| n.id), Some(3));
+        // A link that names the directory it lives in resolves to that directory,
+        // and a link in the middle of a path is traversable.
+        let here = resolve(&t, &parts(&["a", "here"])).expect("`.` names a dir");
+        assert_eq!((here.id, here.kind), (2, NodeKind::Dir));
+        assert_eq!(
+            resolve(&t, &parts(&["l", ".."])).map(|n| n.id),
+            None,
+            "`..` is not a name in the tree, and deref did not change that"
+        );
+    }
+
+    #[test]
+    fn a_broken_or_looping_link_is_not_a_file() {
+        let t = linked();
+        assert!(
+            resolve(&t, &parts(&["gone"])).is_none(),
+            "target missing"
+        );
+        assert!(
+            resolve(&t, &parts(&["loop"])).is_none(),
+            "self-referential"
+        );
+        assert!(
+            resolve(&t, &parts(&["out"])).is_none(),
+            "`..` stops at the view root, so a link cannot name outside the volume"
+        );
+        // The link itself is still in the parent's listing; only a lookup of it
+        // answers "not there", which is what Windows does for a dangling link.
+        assert_eq!(
+            t.readdir(ROOT_INO).into_iter().filter(|n| n.kind == NodeKind::Symlink).count(),
+            7
+        );
     }
 }
