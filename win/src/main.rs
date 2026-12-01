@@ -109,6 +109,28 @@ fn main() {
     }
 }
 
+/// WinFsp's metadata cache lifetime, in milliseconds, from the two cache flags.
+///
+/// `--no-cache` wins over `--cache-ttl`: someone asking for strict coherence
+/// means "zero", whatever TTL is also on the line. The multiplication saturates
+/// and clamps instead of truncating, because WinFsp takes a `u32` of ms and
+/// `--cache-ttl 4294968` — the first second that no longer fits — must read as
+/// "revalidate essentially never" rather than wrapping to 704 ms. Same seam as
+/// the coordinate helpers: the mount that consumes this is `#[cfg(windows)]`, so
+/// the decision lives where a Linux host can still run it.
+#[cfg(any(windows, test))]
+fn meta_cache_ms(no_cache: bool, ttl_secs: u64) -> u32 {
+    if no_cache {
+        0
+    } else {
+        ttl_secs
+            .saturating_mul(1000)
+            .min(u64::from(u32::MAX))
+            .try_into()
+            .unwrap_or(u32::MAX)
+    }
+}
+
 // The coordinate resolution is WinFsp-free, so it is compiled for the tests on
 // any host and only ever called from the Windows mount path (which is why it is
 // gated `any(windows, test)` rather than always present).
@@ -293,10 +315,11 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let meta: Arc<dyn MetaProvider> = Arc::new(rm);
 
     // 2a. Optional presentation lens — the same client-side overlay the kernel
-    //     mount and `grovefs-mac` build, and `grovefs::layout` is unconditional
-    //     in the library, so a `remote-only` link has it. Wrapping the META half
-    //     is the whole wiring: lens entries keep their real inodes, so data IO
-    //     goes straight through to the object.
+    //     mount and `grovefs-mac` build; `grovefs::layout` is unconditional in
+    //     the library, so a `remote-only` link has it. Wrapping the META half is
+    //     the whole wiring: a lens override rewrites only a node's display
+    //     name/parent, its `data_ref` survives, and this volume opens objects by
+    //     that key (`open_ctx` in fs.rs), so bytes still land on the real object.
     let meta: Arc<dyn MetaProvider> = match &cli.layout {
         Some(f) => {
             let rules = grovefs::layout::LayoutRules::parse_file(f)
@@ -331,16 +354,9 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
     //
     //    WinFsp serves the metadata we hand it out of its own caches for these
     //    many milliseconds, which is the Windows equivalent of the kernel mount's
-    //    attribute/dentry TTL. `--no-cache` therefore means "cache nothing": a
-    //    peer's create/write/rename shows up on the very next query instead of
-    //    after the TTL.
-    let meta_cache_ms = if cli.no_cache {
-        0
-    } else {
-        // Saturate at the largest representable timeout instead of truncating:
-        // `--cache-ttl 4294967` must not come out as a 5-second cache.
-        cli.cache_ttl.saturating_mul(1000).min(u32::MAX as u64) as u32
-    };
+    //    attribute/dentry TTL. See [`meta_cache_ms`] for how the two flags turn
+    //    into that number.
+    let meta_cache_ms = meta_cache_ms(cli.no_cache, cli.cache_ttl);
     let mut vp = VolumeParams::new();
     vp.filesystem_name("GroveFs")
         .sector_size(4096)
@@ -406,10 +422,11 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{api_key, resolve_addrs, roster_coords, Cli};
+    use super::{api_key, meta_cache_ms, resolve_addrs, roster_coords, Cli};
     use clap::error::ErrorKind;
     use clap::Parser;
     use grovefs::manager::Roster;
+    use std::path::Path;
 
     /// Env-mutating tests share this lock: `GROVEFS_API_KEY` is process-wide
     /// and cargo runs these in parallel threads, so an unlocked set_var could
@@ -456,6 +473,73 @@ mod tests {
         assert_eq!(api_key(&empty), "7:fromenv");
         unsafe { std::env::remove_var("GROVEFS_API_KEY") };
         assert_eq!(api_key(&empty), "");
+    }
+
+    /// The three flags that closed the capability gap against the mac shell, plus
+    /// the arithmetic behind one of them. `--layout` only takes effect inside the
+    /// `#[cfg(windows)]` mount no Linux host ever runs, so what CAN be pinned
+    /// here is that the flags parse the way the mac shell's do and that the TTL
+    /// lands in WinFsp's `u32` of milliseconds without wrapping: a default
+    /// drifting off 2 s, or `--cache-ttl 4294968` coming out as a 704 ms cache,
+    /// is otherwise a real-Windows-only surprise.
+    #[test]
+    fn the_lens_and_cache_flags_parse_and_the_ttl_clamps_instead_of_wrapping() {
+        let plain = Cli::try_parse_from([
+            "grovefs-win",
+            "--manager",
+            "10.0.0.5:50055",
+            "--view",
+            "alice",
+            "--mount",
+            "M:",
+        ])
+        .unwrap();
+        assert_eq!(plain.layout, None);
+        assert!(!plain.no_cache);
+        assert_eq!(plain.cache_ttl, 2, "same default as the mac shell");
+        assert_eq!(meta_cache_ms(plain.no_cache, plain.cache_ttl), 2000);
+
+        let lens = Cli::try_parse_from([
+            "grovefs-win",
+            "--manager",
+            "10.0.0.5:50055",
+            "--view",
+            "alice",
+            "--mount",
+            "M:",
+            "--layout",
+            "my.rules",
+            "--cache-ttl",
+            "9",
+        ])
+        .unwrap();
+        assert_eq!(lens.layout.as_deref(), Some(Path::new("my.rules")));
+        assert_eq!(meta_cache_ms(lens.no_cache, lens.cache_ttl), 9000);
+
+        // `--no-cache` wins over a TTL that happens to be on the line too.
+        let strict = Cli::try_parse_from([
+            "grovefs-win",
+            "--manager",
+            "10.0.0.5:50055",
+            "--view",
+            "alice",
+            "--mount",
+            "M:",
+            "--no-cache",
+            "--cache-ttl",
+            "9",
+        ])
+        .unwrap();
+        assert!(strict.no_cache);
+        assert_eq!(meta_cache_ms(strict.no_cache, strict.cache_ttl), 0);
+
+        // u32 milliseconds run out at ~49.7 days. 4 294 967 s is the largest TTL
+        // that still fits; past that point the value has to stick at "revalidate
+        // essentially never" rather than wrap back down to a small timeout, which
+        // is exactly what a bare `as u32` would do.
+        assert_eq!(meta_cache_ms(false, 4_294_967), 4_294_967_000);
+        assert_eq!(meta_cache_ms(false, 4_294_968), u32::MAX);
+        assert_eq!(meta_cache_ms(false, u64::MAX), u32::MAX);
     }
 
     /// The same CLI contract the mac shell is held to, and the reason it is
