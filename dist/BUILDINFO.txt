@@ -102,7 +102,7 @@ negative control (per binary CONTENT, not path/timestamp), previous drop ->
         "builds must match" (= 0 from this drop on, 1 before); grep
         grovefs-win for "WinFsp may cache". For the win mount behaviour trust
         the source coordinate 1b364cb + the 27-test suite, not the hash.
-e2e: two runs, in this order, because `dist/` is rebuilt AFTER the board:
+e2e: three runs, in this order, because `dist/` is rebuilt AFTER the board:
         1. full board `FEATURES_TREEDB=1 .build-bin/run_all.sh` in the sibling
         grovefs tree -> GREEN, 48 PASS / 0 FAIL / 1 INFO (bench), logs at
         grovefs .build-bin/logs/20261201-144005. Its client section ran with
@@ -114,10 +114,21 @@ e2e: two runs, in this order, because `dist/` is rebuilt AFTER the board:
         grovefs-win bit-identical) and `.build-bin/test_client.sh` was re-run
         standalone against the same server build (nothing but .md/.html moved
         between the two runs): pass=56 fail=0, log kept at grovefs
-        .tmpedit/client_newdrop_1201.log. Both runs cover SQLite and PG control
+        .tmpedit/client_newdrop_1201.log. All three runs cover SQLite and PG control
         planes, one tree two clients, unknown-view refusal, token gate, DAC
         gate, view kinds (FORK structure / DERIVED read-only), API-key wire
         gate and manager roster bootstrap.
+        3. a third full board after the client section grew: the same
+        `FEATURES_TREEDB=1 .build-bin/run_all.sh` -> GREEN, 48 PASS / 0 FAIL /
+        1 INFO(bench), logs at grovefs .build-bin/logs/20261201-154052, client
+        section pass=60 fail=0. `dist/` was deliberately NOT re-dropped for it:
+        the rule in mac/README is to re-drop on a mount-behaviour or handshake
+        change, and the only kernel movement since a2f3588 is in the
+        documentation of two constants (`CHUNKED_READ_MIN` / CHUNKED_WRITE_MIN
+        comments in src/remote/client.rs, grovefs 768bf24) plus .md/.html. Both
+        shipped files were re-hashed after that run and still match
+        SHA256SUMS.txt byte for byte (8fa36507..., c5e53ab1...), so the source
+        coordinates above still name what these binaries were built from.
         The DAC gate now carries a REAL negative control, and it runs by
         default: section E used to depend on a hand-exported $PRE_DAC_REV that
         the board never sets, so "an old client is refused" was permanently
@@ -128,15 +139,45 @@ e2e: two runs, in this order, because `dist/` is rebuilt AFTER the board:
         old binary MUST mount a pair with no gate and read its content back
         (otherwise a client too ancient to speak to this kernel would be read
         as "the gate works", forever), and the SAME binary MUST be refused by
-        the gated data plane. Measured, both runs: pre-DAC client
+        the gated data plane. Measured, all three runs: pre-DAC client
         9f1f44f6ca40377e3032238be6b41a2f8d24e5f9 (sha256 da8f2cfd4c71c9cb...),
         both halves OK, and the refusal verbatim - "grovefs-mac: data-server
         requires a Data-Access Capability minted by this cluster's meta-server
         (start that meta-server with the same --data-access-key, and mount
         against it)". If no pre-DAC build is discoverable, or it cannot mount
         the ungated pair either, the half reports SKIP rather than passing.
-        Known limit of that board run, unchanged from the previous drop: every
-        file it writes is far under READ_CHUNK (1 MiB, grovefs
-        src/remote/client.rs:40), so the chunked/parallel large-read path - and
-        with it grovefs 0fa72db's past-EOF length fix - is inherited by link,
-        not observed, in this drop.
+        Large-object coverage, MEASURED. The two previous drops closed with
+        "every file the board writes is far under READ_CHUNK, so the
+        chunked/parallel large-read path - and with it grovefs 0fa72db's
+        past-EOF length fix - is inherited by link, not observed". That limit is
+        now replaced on both sides:
+          * section A seeds an 8 MiB object from the KERNEL mount and has THIS
+            client read it COLD (whole file, at 2 MiB application blocks, through
+            an unaligned window straddling a MiB boundary, plus the getattr size)
+            - 4 new assertions, pass 56 -> 60. A multi-megabyte object really does
+            cross this binary's data path now. It has to be kernel-seeded: a file
+            the same mount just wrote is answered from its own page cache and
+            reaches no backend at all, which would make the assertion vacuous.
+          * and what that read provably does NOT exercise is now known by
+            measurement instead of inference: the request size a FUSE mount hands
+            the backend is the KERNEL's, not the application's. On this host
+            (5.4.0-216, fuser 0.18, `MAX_PAGES` granted, counters read off the
+            kernel mount's `.grove-stats` - this shell has no `--stats`) a mounted
+            read arrives as 128 KiB whatever `dd bs` says: 128k, 512k, 1M, 2M and
+            4M each give exactly 65 `io.remote.read_rtt` ops per 8 MiB. A mounted
+            write arrives as 1 MiB. `io.remote.chunked` stays 0 through all of it,
+            so neither CHUNKED_READ_MIN (1 MiB) nor CHUNKED_WRITE_MIN (4 MiB) is
+            reachable THROUGH A MOUNT, and the long-standing claim that mounted
+            large IO is chunked and parallelized was wrong. It is corrected in the
+            kernel docs (USAGE.md / USAGE.en.md §8, docs.html §14.1.1 / §14.11 /
+            §21 / the deep-dive write path) and in the constants' own doc comment
+            - grovefs 768bf24.
+          * the chunked path itself is gated where it IS reachable - a caller that
+            hands the backend a whole multi-megabyte range - by the sibling
+            kernel's `tests/remote_roundtrip.rs` against a real TCP data-server
+            (stitch order, the past-EOF length trim i.e. 0fa72db's fix, agreement
+            with piecewise single reads, a failed slice not swallowed as a
+            zero-filled success, chunked-write round trip). Striping is a separate
+            matter and its claim stands: `ShardedBackend::chunks_for`
+            (src/backend/sharded.rs:389) places stripes by OFFSET, so >=16 MiB
+            really does fan out across data-servers even through a mount.
