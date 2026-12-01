@@ -65,7 +65,7 @@ so on Linux they are **not** in the build graph at all:
 
 ```sh
 cd win
-cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 19 tests (11 mapping, 8 roster/bootstrap/credential)
+cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 26 tests (17 mapping, 9 CLI/bootstrap/credential)
 ```
 
 (`cargo test -p grovefs-win` from the workspace root does the same.)
@@ -166,6 +166,16 @@ Both flags come from the `M_OPEN` ack, and the content flag is enforced HERE:
 the server never gates the byte stream, so this client must be rebuilt
 whenever the kernel's handshake grows a field. Press `Ctrl-C` to unmount.
 
+`--layout FILE` is the same client-side presentation lens the kernel mount and
+`grovefs-mac` build (`grovefs layout show` prints a rules file): it reshapes how
+this mount displays the view without touching the stored tree, and writes through
+the lens still land on the real entries. `--no-cache` / `--cache-ttl SECS` are the
+metadata half of coherence — they set WinFsp's `security_timeout`,
+`dir_info_timeout` and `file_info_timeout` (default 2 s each). They are the only
+cache this mount has: it keeps no client-side copy of file BYTES at all (every
+`read` callback goes to the data server), so a peer's write can only go stale here
+as a directory entry or an attribute.
+
 When the cluster's `meta-server` runs with `--data-access-key`, the
 Data-Access Capability it mints at `M_OPEN` is latched and replayed on every
 data-plane `OP_OPEN` automatically — no flag to pass. A `data-server` in
@@ -183,13 +193,43 @@ at mount with the server's refusal text rather than silently losing writes.
   deployment; the board's `client` suite pins both halves of that pair.
 * No POSIX record locks surfaced through the mount (GroveFS has the primitive;
   mapping it to WinFsp byte-range locks is future work).
-* No `--layout` lens yet (the mac shell has one): this shell decomposes WinFsp
-  `\path\to\name` strings, a different path space from the lens's POSIX `/`,
-  and wiring it without a real Windows mount to verify against would ship an
-  untested claim rather than a port.
+* `--layout` attaches at the [`MetaProvider`] seam, which is component-based
+  (`lookup(parent, name)`), so the Win32 `\path\to\name` decomposition this shell
+  does above it never reaches the lens. What is NOT covered is a real Windows
+  mount: the wiring rests on the Linux-side `grovefs::layout` suite plus the
+  offline `x86_64-pc-windows-gnu` type gate.
+* Path resolution costs one `lookup` per component (`mapping::resolve`), so a deep
+  path is a burst of round trips and the walk is not atomic against a peer's
+  concurrent rename. Batched resolution (`M_READDIRP` / a tree dump) or a client
+  cache with invalidation safety would fix both; neither can be verified from this
+  host, and an invalidation-unsafe cache is the worse failure of the two.
 * No NT ACLs: security is the server-side credential gate (`--token` /
   `--api-key`); files report existence + read-only attribute only.
-* Symlink nodes are represented but not rendered as Windows reparse points.
+* Symlink nodes are presented as the entry they NAME: a resolution follows the
+  chain (at most `MAX_LINK_HOPS = 8` hops), `..` cannot leave the view root, and a
+  broken or looping link answers `STATUS_OBJECT_NAME_NOT_FOUND` — what Windows
+  reports for a dangling link. They are deliberately NOT rendered as reparse
+  points: `VolumeParams` declares `reparse_points(false)`, so an application has
+  no way to ask for the link itself, and the NT path parser's rule for a
+  filesystem that reports no reparse point is exactly "follow it". Presenting the
+  link as a plain file was the old shape, and because a symlink has no
+  `data_ref` it produced an entry that opened and then refused every read.
+* `rename` passes the caller's `replace_if_exists` through to the backend's
+  `noreplace` flag, so `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING` fails with
+  `STATUS_OBJECT_NAME_COLLISION` instead of destroying the target file.
+* `read_directory` honours the search pattern an application hands
+  `FindFirstFile`/`FindNextFile` (case-insensitive `*` and `?`, `None`/`"*"` meaning
+  everything). Two Win32 quirks are deliberately NOT carried over: 8.3 short-name
+  matching (GroveFS has no short names) and the legacy rule that makes `file.txt`
+  also match `file.txtw` — names here are POSIX names, so `*.txt` means exactly
+  what it says.
+* A node whose object was never written is the normal state of a file another
+  client created and has not written to yet — GroveFS materializes the object on
+  the first write or truncate, and the kernel mount reads such a file as empty.
+  This mount answers the same way: `read` returns end-of-file and `flush` returns
+  success for `NotFound` only (`mapping::object_never_written`); every other
+  backend error still reaches the application, so a dead data server is not
+  reported as an empty file.
 
 [`MetaProvider`]: ../../grovefs/src/meta.rs
 [`StorageBackend`]: ../../grovefs/src/backend/mod.rs

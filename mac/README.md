@@ -116,8 +116,11 @@ grovefs-mac --manager HOST:PORT --roster-key-file PATH [--deployment NAME] \
   with EPERM.
 * `-o` passes extra fuser/macFUSE options (`allow_root`, `allow_other`,
   `default_permissions`, `auto_unmount`, `volname=...`).
-* `Ctrl-C` unmounts through the session's unmounter, so no stale volume is left
-  behind.
+* `Ctrl-C` unmounts through the session's unmounter. If that call is refused
+  (a busy file is the usual reason) the mount is NOT silently dropped: the
+  handler prints `unmount on Ctrl-C FAILED: …` naming the mount point, because
+  the process exits with macFUSE still holding it — force it off with
+  `diskutil unmount force <mountpoint>` before remounting.
 
 ## v1 scope
 

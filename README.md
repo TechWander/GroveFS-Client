@@ -30,7 +30,7 @@
 - **轻量 client-only**：Windows 只链接 `remote-only`，macOS 额外链接 `fuse-bridge`；不引入服务端元数据引擎、PostgreSQL、SQLite 或 NFS。
 - **无需本地权威存储**：客户端不保存视图数据库或文件块；只有二进制、配置、roster 密钥和操作系统页缓存。
 - **读写与只读自由切换**：默认按服务端权限挂载，`--ro` 强制只读；派生视图与只读 API key 也会自动呈现为只读。
-- **跨客户端一致性**：服务端默认推送失效通知；macOS 客户端可用 `--no-cache` 绕过内核缓存，获得确定的即时可见性。
+- **跨客户端一致性**：服务端默认推送失效通知；macOS 与 Windows 客户端都可用 `--no-cache` 绕过各自的元数据缓存，获得确定的即时可见性。
 - **视图语义完整**：支持 base、derived、alias、fork；fork 的结构可写、共享内容只读。
 - **安全引导**：服务地址只来自 manager 签名的 roster，客户端使用 `roster.key` 验签；manager 不代理文件流量。
 - **凭据可避开命令行**：`--api-key` 可回退到 `GROVEFS_API_KEY`；Data-Access Capability 在握手时自动转发，无需额外配置。
@@ -220,9 +220,9 @@ Get-Content M:\demo\hello.txt
 | `--api-key ID:SECRET` | 是 | 是 | 可撤销的按调用方凭据；留空时回退 `GROVEFS_API_KEY` |
 | `--mount DIR` | 是 | 是 | macOS 现有目录；Windows 盘符、目录或 `next` |
 | `--ro` | 是 | 是 | 强制整个挂载只读 |
-| `--no-cache` | 是 | 否 | macOS：关闭内核缓存，跨客户端即时可见 |
-| `--cache-ttl SECS` | 是 | 否 | macOS：属性/目录项缓存 TTL，默认 2 秒 |
-| `--layout FILE` | 是 | 否 | macOS：本挂载专属的显示透镜 |
+| `--no-cache` | 是 | 是 | 关闭元数据缓存以获得确定的跨客户端即时可见（macOS：内核缓存；Windows：WinFsp 的目录/属性缓存） |
+| `--cache-ttl SECS` | 是 | 是 | 属性/目录项缓存 TTL，默认 2 秒 |
+| `--layout FILE` | 是 | 是 | 本挂载专属的显示透镜（`grovefs layout show` 打印一份规则） |
 | `-o, --options ...` | 是 | 否 | 透传 fuser/macFUSE 选项 |
 
 > **参数名差异**：本仓两个客户端使用 `--mount`，没有 `-m` 短参数。Linux 主项目 `grovefs mount` 才使用 `-m/--mountpoint`，例如：
@@ -412,7 +412,7 @@ printf 'must fail\n' > "$HOME/mnt/team-ro/should-not-exist.txt"
 # 预期：Read-only file system
 ```
 
-Windows 客户端没有 `--no-cache` / `--cache-ttl` 参数；它依赖服务端失效推送与 Windows 缓存语义。需要严格、可重复的即时可见性测试时，优先使用 macOS 客户端或 Linux 主项目客户端。
+Windows 客户端同样有 `--no-cache` / `--cache-ttl`，作用面只在**元数据**：它把 WinFsp 的 `security_timeout` / `dir_info_timeout` / `file_info_timeout` 压到 0（或 TTL），而这个挂载的**字节**本来就没有客户端缓存——每一次 `read` 回调都直接打到 data-server。因此需要严格、可重复的即时可见测试时，两端都可以加 `--no-cache`；Linux 主项目客户端仍是首选的对照面。
 
 ## 环境要求与依赖
 
@@ -715,9 +715,9 @@ Press `Ctrl-C` in the foreground terminal. Both clients unmount and exit. Avoid 
 | `--api-key ID:SECRET` | Yes | Yes | Revocable per-caller credential; falls back to `GROVEFS_API_KEY` |
 | `--mount DIR` | Yes | Yes | macOS directory; Windows drive, directory, or `next` |
 | `--ro` | Yes | Yes | Force the whole mount read-only |
-| `--no-cache` | Yes | No | macOS: bypass kernel cache for immediate cross-client visibility |
-| `--cache-ttl SECS` | Yes | No | macOS: attribute/dentry cache TTL, default 2 seconds |
-| `--layout FILE` | Yes | No | macOS: per-mount presentation lens |
+| `--no-cache` | Yes | Yes | Drop metadata caching for deterministic cross-client visibility (macOS: kernel cache; Windows: WinFsp directory/attribute cache) |
+| `--cache-ttl SECS` | Yes | Yes | Attribute/dentry cache TTL, default 2 seconds |
+| `--layout FILE` | Yes | Yes | Per-mount presentation lens (`grovefs layout show` prints a rules file) |
 | `-o, --options ...` | Yes | No | Extra fuser/macFUSE options |
 
 > **Flag-name difference**: both clients in this repository use `--mount` and have no `-m` short flag. Only the Linux main-project `grovefs mount` uses `-m/--mountpoint`:
@@ -905,7 +905,7 @@ printf 'must fail\n' > "$HOME/mnt/team-ro/should-not-exist.txt"
 # Expected: Read-only file system
 ```
 
-The Windows client has no `--no-cache` / `--cache-ttl` flags. It relies on server invalidations and Windows cache semantics. For strict, repeatable immediate-visibility tests, prefer the macOS client or the Linux main-project client.
+The Windows client has `--no-cache` / `--cache-ttl` too, and they govern **metadata** only: they drive WinFsp's `security_timeout` / `dir_info_timeout` / `file_info_timeout` to 0 (or to the TTL). This mount has no client-side cache for **bytes** at all — every `read` callback goes straight to the data server. So either platform can be run with `--no-cache` for a strict, repeatable immediate-visibility test; the Linux main-project client remains the reference surface.
 
 ## Environment Requirements
 

@@ -206,7 +206,7 @@ cat /Volumes/alice/docs/a.txt
 <span class="out"># hi</span>
 ssh 10.0.0.1 'ls /data/gfs/blocks | head'      <span class="cmt"># 看得到 00 01 02 … 的哈希桶目录</span>
 
-<span class="cmt"># 收工：Ctrl-C（走 session 的 unmounter，不留死卷）</span></code></pre>
+<span class="cmt"># 收工：Ctrl-C（走 session 的 unmounter；卸载被拒会打一行带挂载点的告警并给出 diskutil 补救命令）</span></code></pre>
 <pre><code><span class="cmt"># Windows（PowerShell，已装 WinFsp 2.1）：挂成盘符，或交给 WinFsp 挑空盘</span>
 .\grovefs-win.exe --manager 10.0.0.1:50055 --roster-key-file C:\etc\grovefs\roster.key `
                   --view alice --token s3cr3t --mount M:
@@ -278,7 +278,7 @@ cd $C &amp;&amp; cargo check -p grovefs-win --target x86_64-pc-windows-gnu
 <h2 class="part">第二部分 · 挂载与参数</h2>
 
 <h3 id="s21">2.1 参数总表</h3>
-<p>两个壳共享同一组「连哪儿、连谁、用什么凭据」的参数；差异只在<b>挂载点形态</b>与<b>缓存控制</b>——缓存那一层 WinFsp 与 fuser/macFUSE 的表达方式不同，所以 win 侧没有那几个 flag。表以 <code>--help</code> 为准（本仓自己的 <code>dist/</code> 里那两枚二进制就能打印出来）。</p>
+<p>两个壳共享同一组「连哪儿、连谁、用什么凭据」的参数；差异只在<b>挂载点形态</b>与<b>缓存控制那层的名词</b>——WinFsp 与 fuser/macFUSE 表达缓存的方式不同（前者是卷参数上的几个 info 超时，后者是内核 dentry/attr TTL），但两边现在都有同名的那几个 flag。表以 <code>--help</code> 为准（本仓自己的 <code>dist/</code> 里那两枚二进制就能打印出来）。</p>
 <div class="tw">
 <table>
   <tr><th>参数</th><th>win</th><th>mac</th><th>含义</th></tr>
@@ -290,9 +290,9 @@ cd $C &amp;&amp; cargo check -p grovefs-win --target x86_64-pc-windows-gnu
   <tr><td><code>--token TOKEN</code></td><td>可选</td><td>可选</td><td>集群静态令牌，对应服务端 <code>--token</code>。空 = 只按无凭据尝试</td></tr>
   <tr><td><code>--api-key ID:SECRET</code></td><td>可选</td><td>可选</td><td>面向 <code>--require-api-key</code> 服务端的可撤销按调用方凭据（<code>grovefs apikey create --for mount</code> 铸造）。旗标留空时回退 env <code>GROVEFS_API_KEY</code>——与 <code>grovefs mount</code> 同一入口形状，部署可以把 secret 留在 <code>ps</code> 与 shell history 之外</td></tr>
   <tr><td><code>--ro</code></td><td>可选</td><td>可选</td><td>无论服务端允许什么都强制只读。与服务端下发的只读是「或」关系</td></tr>
-  <tr><td><code>--no-cache</code></td><td>—</td><td>可选</td><td>严格跨客户端一致性：dentry/attr TTL 归零 + <code>FOPEN_DIRECT_IO</code>，绕过内核缓存直读</td></tr>
-  <tr><td><code>--cache-ttl SECS</code></td><td>—</td><td>可选</td><td>内核属性/目录项缓存 TTL，默认 2 秒；给了 <code>--no-cache</code> 就被忽略</td></tr>
-  <tr><td><code>--layout FILE</code></td><td>—</td><td>可选</td><td>本挂载专属的<b>显示透镜</b>（与内核 <code>mount --layout</code> 同一规则文件、同一 <code>LayoutMeta</code>）：<code>hide</code>/<code>only</code>/<code>map</code>/<code>link</code> 只重组这一个挂载看到的目录形，存储树与其他客户端不受影响；经透镜写落到真实条目，往透镜合成的目录里直接新建报 <code>EPERM</code>。win 壳暂缺：映射层用的是 WinFsp 的 <code>\path\to\name</code> 分解，透镜的路径空间与之不同，需真机验证后再接</td></tr>
+  <tr><td><code>--no-cache</code></td><td>可选</td><td>可选</td><td>严格跨客户端一致性。mac：dentry/attr TTL 归零 + <code>FOPEN_DIRECT_IO</code>，绕过内核缓存直读；win：把 WinFsp 的 security/dir/file info 超时压到 0（字节面本来就每次直通 data-server，能滞后的只有目录项与属性）</td></tr>
+  <tr><td><code>--cache-ttl SECS</code></td><td>可选</td><td>可选</td><td>属性/目录项缓存 TTL，默认 2 秒（mac 落在内核缓存上，win 灌进 WinFsp 那三个 info 超时）；给了 <code>--no-cache</code> 就被忽略</td></tr>
+  <tr><td><code>--layout FILE</code></td><td>可选</td><td>可选</td><td>本挂载专属的<b>显示透镜</b>（与内核 <code>mount --layout</code> 同一规则文件、同一 <code>LayoutMeta</code>）：<code>hide</code>/<code>only</code>/<code>map</code>/<code>link</code> 只重组这一个挂载看到的目录形，存储树与其他客户端不受影响；经透镜写落到真实条目，往透镜合成的目录里直接新建报 <code>EPERM</code>。win 侧接在同一道接缝上：透镜包的是 <code>MetaProvider</code>（逐组件 <code>lookup(parent, name)</code>），WinFsp 的 <code>\path\to\name</code> 分解发生在它上面一层，两个路径空间不同层；真机挂载尚未验证，离线只有 Linux 侧的 <code>grovefs::layout</code> 用例与 <code>x86_64-pc-windows-gnu</code> 类型门</td></tr>
   <tr><td><code>-o, --options …</code></td><td>—</td><td>可选</td><td>透传给 fuser/macFUSE：<code>allow_root</code>、<code>allow_other</code>、<code>default_permissions</code>、<code>auto_unmount</code>、<code>volname=…</code>、<code>ro</code></td></tr>
 </table>
 </div>
@@ -312,7 +312,7 @@ cd $C &amp;&amp; cargo check -p grovefs-win --target x86_64-pc-windows-gnu
             [--ro] [--no-cache] [--cache-ttl SECS] [--layout FILE] [-o OPT]...</code></pre>
 <ul>
   <li><b>挂载点必须已存在</b>：macFUSE 往上挂，不替你建目录。习惯做法是 <code>/Volumes/alice</code>，并且 mac 侧默认会带上 <code>volname=GroveFS-&lt;view&gt;</code>，让访达显示成有名字的卷。</li>
-  <li><b>卸载只用 Ctrl-C</b>：信号处理里调 session 自带的 unmounter，正常收工会打印 <code>grovefs-mac: unmounted &lt;目录&gt;</code> 并且不留死卷。硬 <code>kill -9</code> 之后要用 <code>fusermount -u</code> 兜底。</li>
+  <li><b>卸载只用 Ctrl-C</b>：信号处理里调 session 自带的 unmounter，正常收工会打印 <code>grovefs-mac: unmounted &lt;目录&gt;</code>。这一路并不保证成功：unmount 被拒（常见原因是文件正忙）时进程照样退出，而 macFUSE 仍持着挂载点——现在会打一行 <code>unmount on Ctrl-C FAILED: …</code> 并指名那个路径与 <code>diskutil unmount force &lt;挂载点&gt;</code>。硬 <code>kill -9</code> 之后要用 <code>fusermount -u</code> 兜底。</li>
   <li><b>挂载横幅是合同</b>：<code>mounted view 'x' at /y (read-only: R, content read-only: C)</code>。R 由 ack 字节 [0] 或 <code>--ro</code>/<code>-o ro</code> 决定，C 由字节 [2]（fork）决定；名字解到别的视图时，在此之前还会先打一行合同说明（见 <a href="#s32">3.2</a>）。</li>
   <li><b>macOS 与 Linux 同一份源码</b>：在 Linux 上它用 fuser 的纯 Rust 挂载，因此可以当作「非内核客户端」的协议探针来跑真挂载——内核板子的 <code>client</code> 段正是这么用的。</li>
 </ul>
@@ -331,7 +331,7 @@ cd $C &amp;&amp; cargo check -p grovefs-win --target x86_64-pc-windows-gnu
 </ul>
 
 <h3 id="s24">2.4 缓存与多客户端一致性</h3>
-<p>这里的缓存是<b>客户端主机内核</b>里的属性/目录项缓存，不是服务端的什么开关。默认 <code>--cache-ttl 2</code>：同一挂载点上的名字解析与 stat 结果最多复用 2 秒，也就是说<b>另一个客户端造成的结构变化，本机最多滞后约 2 秒看到</b>；要「对面一写、这边立刻可见」就挂 <code>--no-cache</code>，代价是每个 open 都带 <code>FOPEN_DIRECT_IO</code>，读直穿到 data-server。win 侧没这两个 flag，缓存时效由 WinFsp 的 volume/dir/file info 超时（本页 <a href="#s23">2.3</a> 那组卷参数）决。</p>
+<p>这里的缓存是<b>客户端主机内核</b>里的属性/目录项缓存，不是服务端的什么开关。默认 <code>--cache-ttl 2</code>：同一挂载点上的名字解析与 stat 结果最多复用 2 秒，也就是说<b>另一个客户端造成的结构变化，本机最多滞后约 2 秒看到</b>；要「对面一写、这边立刻可见」就挂 <code>--no-cache</code>，代价是每个 open 都带 <code>FOPEN_DIRECT_IO</code>，读直穿到 data-server。win 侧同样有这两个 flag，作用面在元数据（字节面本来每次直通 data-server），缓存时效由 WinFsp 的 volume/dir/file info 超时（本页 <a href="#s23">2.3</a> 那组卷参数）决。</p>
 <div class="warn"><b>fork 挂载不协商 writeback cache。</b>这是刻意的：内容写必须真的走到挂载这一层才能被拒——如果内核把写攒在页缓存里延迟回写，应用会「写成功、事后悄悄丢字节」，那比 <code>EROFS</code> 难查得多。所以 <code>content_ro</code> 为真时，客户端不参与 writeback 协商，第一次 <code>write(2)</code> 就返回 <code>EROFS</code>。mac 侧这条由复用的 <code>fs_impl::GroveFS</code> 保证，win 侧由 <code>mapping.rs</code> 的同一判定保证。</div>
 </section>
 
@@ -529,7 +529,8 @@ grep -c "view-definition tail" $C/dist/grovefs-mac
   <tr><td>roster 的后续刷新</td><td>只在挂载建立那一刻问一次；之后 manager 改了声明，<b>活挂载不会跟着换坐标</b></td><td>刻意设计：manager 是引导不是代理，所以它的宕机只会拒绝一次新挂载（fail-closed），动不到已建立的挂载。要换坐标就重挂；内核 <code>mount --manager</code> 同形</td></tr>
   <tr><td>按用户/按视图的数据 ACL</td><td>无。<code>getuid()</code> 只作为审计归属发给 meta</td><td>访问控权靠 <code>--token</code> / <code>--api-key</code>（可附只读位）/ DAC；数据键空间是一平面 KV</td></tr>
   <tr><td>win：POSIX 记录锁</td><td>不透过挂载暴露</td><td>GroveFS 有原语，到 WinFsp 字节范围锁的映射是未做的后续工作</td></tr>
-  <tr><td>win：NT ACL / 符号链 reparse point / 备用数据流</td><td>无。文件只报「存在 + 只读位」；符号链节点能表示但不渲染成 reparse point</td><td>与上一行同属 WinFsp 回调面的未完成部分（卷参数里也直接关掉了）</td></tr>
+  <tr><td>win：NT ACL / 备用数据流 / 符号链 reparse point</td><td>无 NT ACL，文件只报「存在 + 只读位」；备用数据流在名字里被剥掉。符号链<b>按它指向的条目呈现</b>：解析时逐跳跟随（上限 <code>MAX_LINK_HOPS = 8</code>，<code>..</code> 不能越出视图根，断链/环回答 <code>STATUS_OBJECT_NAME_NOT_FOUND</code>），但卷声明 <code>reparse_points(false)</code>，所以应用拿不到「链本身」</td><td>真渲染 reparse point 要开卷特性并实现 WinFsp 的四个 reparse 回调，而本机连 <code>#[cfg(windows)]</code> 那半边的编译面都只有 vendor stub 能过；「不报 reparse point 就跟随着走」本来就是 NT 路径解析器的规则，而旧形状（能 open、大小正常、一读就错）是个假文件</td></tr>
+  <tr><td>win：路径解析代价</td><td><code>mapping::resolve</code> 每个路径组件一次 <code>lookup</code>，深路径是一串往返，并且整趟 walk 对同伴的并发 rename 不是原子的</td><td>批量化（<code>M_READDIRP</code> / 整树 dump）或带失效安全保证的客户端缓存都能治；两条都只能真机验，而不安全的缓存比现状更糟</td></tr>
   <tr><td>mac：多线程分发</td><td>单线程 session loop</td><td>fuser 的 <code>n_threads</code>/<code>clone_fd</code> 是 Linux 优化；macFUSE 就服一个环</td></tr>
   <tr><td>mac：tags / resource fork / ACL</td><td>无</td><td>不造 macOS 专有元数据，树就是 GroveFS 视图，按 POSIX 形状呈现</td></tr>
 </table>
@@ -539,7 +540,7 @@ grep -c "view-definition tail" $C/dist/grovefs-mac
 <p>四层，从上到下代价递增；<b>前三层在任意 Linux 主机上都能跑</b>，不需要 Mac 或 Windows。</p>
 <h4>① 本地（本仓，无需任何服务端）</h4>
 <pre><code>cd $C
-cargo test                          <span class="cmt"># 工作区全部成员：win 19 条（11 条 mapping 门判定 + 4 条 roster 坐标 + 3 条 --manager 的 CLI 契约 + 1 条 api-key env 兜底），mac 9 条（4 条 roster 坐标 + 3 条 --manager 的 CLI 契约 + 1 条 api-key env 兜底 + 1 条 --layout 旗标）</span>
+cargo test                          <span class="cmt"># 工作区全部成员：win 26 条（17 条 mapping 门判定 + 4 条 roster 坐标 + 3 条 --manager 的 CLI 契约 + 1 条 api-key env 兜底 + 1 条缓存/透镜旗标），mac 9 条（4 条 roster 坐标 + 3 条 --manager 的 CLI 契约 + 1 条 api-key env 兜底 + 1 条 --layout 旗标）</span>
 cargo clippy --workspace --all-targets
 cargo build --release -p grovefs-mac -p grovefs-win &amp;&amp; strip --strip-unneeded target/release/*</code></pre>
 <p>要验 <code>#[cfg(windows)]</code> 那段挂载代码，走 <a href="#s15">1.5</a> 最后的 vendor stub 路线（patch 只加在<b>工作区根</b>，验完连 <code>Cargo.lock</code> 一起复原）。</p>
