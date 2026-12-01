@@ -387,7 +387,7 @@ impl FileSystemContext for GroveWinFs {
         _context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
-        _replace_if_exists: bool,
+        replace_if_exists: bool,
     ) -> Result<()> {
         self.check_writable()?;
         let old_parts = Self::parts(file_name);
@@ -404,9 +404,18 @@ impl FileSystemContext for GroveWinFs {
             .ok_or_else(|| nt(mapping::STATUS_INVALID_PARAMETER))?;
         let new_parent = mapping::parent_ino(&*self.meta, &new_parts)
             .ok_or_else(|| nt(mapping::STATUS_OBJECT_PATH_NOT_FOUND))?;
-        // GroveFS rename: noreplace=false gives Windows overwrite semantics.
+        // GroveFS rename: pass the caller's own intent through. `MoveFileEx`
+        // without MOVEFILE_REPLACE_EXISTING (and plain `MoveFile`) means "fail if
+        // the target exists"; hardcoding `noreplace = false` here used to
+        // destroy that target file silently. See `mapping::rename_noreplace`.
         self.meta
-            .rename(old_parent, &old_name, new_parent, &new_name, false)
+            .rename(
+                old_parent,
+                &old_name,
+                new_parent,
+                &new_name,
+                mapping::rename_noreplace(replace_if_exists),
+            )
             .map_err(|e| nt(mapping::meta_err_to_status(e)))?;
         Ok(())
     }

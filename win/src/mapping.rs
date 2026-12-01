@@ -189,6 +189,19 @@ pub fn node_attrs(node: &NodeInfo) -> FileAttrs {
     }
 }
 
+/// The `noreplace` bit GroveFS' `M_RENAME` wants for a WinFsp rename request.
+///
+/// WinFsp hands over exactly what the application asked for: `MoveFile`, and
+/// `MoveFileEx` without `MOVEFILE_REPLACE_EXISTING`, both mean "fail if the target
+/// exists". Sending `noreplace = false` for those callers is not a conservative
+/// default — it silently destroys the target file the caller wanted kept. The
+/// backend answers `E_EXISTS`, which [`meta_err_to_status`] renders as
+/// `STATUS_OBJECT_NAME_COLLISION` (WinFsp turns that into `ERROR_FILE_EXISTS`
+/// for `MoveFileEx`, the documented failure).
+pub fn rename_noreplace(replace_if_exists: bool) -> bool {
+    !replace_if_exists
+}
+
 /// Map a [`MetaError`] to the closest NTSTATUS WinFsp understands.
 pub fn meta_err_to_status(e: MetaError) -> i32 {
     match e {
@@ -267,6 +280,23 @@ mod tests {
             nlink: 2,
             size,
         }
+    }
+
+    #[test]
+    fn a_rename_that_may_not_replace_reaches_the_backend_as_noreplace() {
+        // `MoveFileEx` WITHOUT MOVEFILE_REPLACE_EXISTING must not clobber the target.
+        assert!(
+            rename_noreplace(false),
+            "the flag is the caller's request, not a knob we may drop"
+        );
+        // ... while `MoveFileEx` WITH MOVEFILE_REPLACE_EXISTING still goes
+        // through the overwrite path.
+        assert!(!rename_noreplace(true));
+        // And the refusal it produces is the collision status, not a generic fault.
+        assert_eq!(
+            meta_err_to_status(MetaError::Exists),
+            STATUS_OBJECT_NAME_COLLISION
+        );
     }
 
     #[test]
