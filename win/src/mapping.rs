@@ -408,16 +408,25 @@ mod tests {
         assert!(name_matches(Some("*.txt"), "notes.TXT"), "case-insensitive");
         assert!(!name_matches(Some("*.txt"), "notes.md"));
         assert!(name_matches(Some("a?c"), "ABC"));
-        assert!(!name_matches(Some("a?c"), "ac"), "`?` needs a real character");
+        assert!(
+            !name_matches(Some("a?c"), "ac"),
+            "`?` needs a real character"
+        );
         assert!(name_matches(Some("readme"), "README"));
         assert!(name_matches(Some("*.tar.gz"), "a.tar.gz"));
         assert!(!name_matches(Some("*.gz"), "gz"), "the dot is literal");
-        assert!(name_matches(Some("*"), ""), "a `*` even matches an empty name");
+        assert!(
+            name_matches(Some("*"), ""),
+            "a `*` even matches an empty name"
+        );
         assert!(
             name_matches(Some("a*b*c"), "abc"),
             "adjacent `*` may both match nothing"
         );
-        assert!(!name_matches(Some("a*b*c"), "ab"), "the literal tail must land");
+        assert!(
+            !name_matches(Some("a*b*c"), "ab"),
+            "the literal tail must land"
+        );
         // A pattern with no `*` that runs out mid-name: this is the branch the
         // `*.txt` refusals above never reach, because a `*` always backtracks
         // to the end instead.
@@ -425,7 +434,10 @@ mod tests {
             !name_matches(Some("abc"), "abcd"),
             "a literal pattern must not match a longer name"
         );
-        assert!(!name_matches(Some("a?c"), "abcd"), "`?` fills exactly one slot");
+        assert!(
+            !name_matches(Some("a?c"), "abcd"),
+            "`?` fills exactly one slot"
+        );
     }
 
     #[test]
@@ -711,7 +723,13 @@ mod tests {
         t.add(8, ROOT_INO, "up", NodeKind::Symlink, Some("a/../a/f.txt"));
         t.add(9, 2, "here", NodeKind::Symlink, Some("."));
         t.add(10, ROOT_INO, "loop", NodeKind::Symlink, Some("loop"));
-        t.add(11, ROOT_INO, "out", NodeKind::Symlink, Some("../../etc/passwd"));
+        t.add(
+            11,
+            ROOT_INO,
+            "out",
+            NodeKind::Symlink,
+            Some("../../etc/passwd"),
+        );
         t
     }
 
@@ -748,14 +766,8 @@ mod tests {
     #[test]
     fn a_broken_or_looping_link_is_not_a_file() {
         let t = linked();
-        assert!(
-            resolve(&t, &parts(&["gone"])).is_none(),
-            "target missing"
-        );
-        assert!(
-            resolve(&t, &parts(&["loop"])).is_none(),
-            "self-referential"
-        );
+        assert!(resolve(&t, &parts(&["gone"])).is_none(), "target missing");
+        assert!(resolve(&t, &parts(&["loop"])).is_none(), "self-referential");
         assert!(
             resolve(&t, &parts(&["out"])).is_none(),
             "`..` stops at the view root, so a link cannot name outside the volume"
@@ -763,7 +775,10 @@ mod tests {
         // The link itself is still in the parent's listing; only a lookup of it
         // answers "not there", which is what Windows does for a dangling link.
         assert_eq!(
-            t.readdir(ROOT_INO).into_iter().filter(|n| n.kind == NodeKind::Symlink).count(),
+            t.readdir(ROOT_INO)
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::Symlink)
+                .count(),
             7
         );
     }

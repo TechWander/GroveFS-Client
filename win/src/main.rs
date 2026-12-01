@@ -80,6 +80,25 @@ struct Cli {
     /// Present the view strictly read-only regardless of what the server allows.
     #[arg(long)]
     ro: bool,
+    /// Presentation overlay: a rules file that reshapes how THIS mount displays
+    /// the view without touching the stored tree (`grovefs layout show` prints
+    /// one). Client-side and per-mount, exactly like the kernel mount's and the
+    /// mac mount's `--layout`: two clients of one view can show different cuts of
+    /// the same authoritative data, and writes through the lens still land on the
+    /// real entries.
+    #[arg(long)]
+    layout: Option<PathBuf>,
+    /// Strict cache coherence for multi-client mounts: let WinFsp keep no
+    /// directory/file metadata, so a peer's write is visible on the next query.
+    /// This client already reads BYTES straight through — every `read` callback
+    /// goes to the data server — so this is the metadata half of the mac mount's
+    /// identical `--no-cache`.
+    #[arg(long = "no-cache")]
+    no_cache: bool,
+    /// How long WinFsp may cache directory/file metadata, in seconds (default 2).
+    /// Ignored when `--no-cache` is set; same knob, same default as mac/Linux.
+    #[arg(long = "cache-ttl", value_name = "SECS", default_value_t = 2)]
+    cache_ttl: u64,
 }
 
 fn main() {
@@ -273,6 +292,27 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let meta: Arc<dyn MetaProvider> = Arc::new(rm);
 
+    // 2a. Optional presentation lens — the same client-side overlay the kernel
+    //     mount and `grovefs-mac` build, and `grovefs::layout` is unconditional
+    //     in the library, so a `remote-only` link has it. Wrapping the META half
+    //     is the whole wiring: lens entries keep their real inodes, so data IO
+    //     goes straight through to the object.
+    let meta: Arc<dyn MetaProvider> = match &cli.layout {
+        Some(f) => {
+            let rules = grovefs::layout::LayoutRules::parse_file(f)
+                .map_err(|e| format!("bad layout file {}: {e}", f.display()))?;
+            eprintln!(
+                "grovefs-win: layout overlay {}: {} hide, {} only, {} reloc rule(s)",
+                f.display(),
+                rules.hide.len(),
+                rules.only.len(),
+                rules.reloc.len(),
+            );
+            Arc::new(grovefs::layout::LayoutMeta::new(meta, rules))
+        }
+        None => meta,
+    };
+
     // 2. Object bytes over the LAN (single data-server; no striping in v1 — the
     //    sharded backend is `native`-gated, so a `remote-only` client cannot
     //    link it; a roster declaring several members is refused by
@@ -288,16 +328,30 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let fs = GroveWinFs::new(meta, backend, read_only, content_ro);
 
     // 4. Volume shape. WinFsp needs a filesystem id + sane geometry.
+    //
+    //    WinFsp serves the metadata we hand it out of its own caches for these
+    //    many milliseconds, which is the Windows equivalent of the kernel mount's
+    //    attribute/dentry TTL. `--no-cache` therefore means "cache nothing": a
+    //    peer's create/write/rename shows up on the very next query instead of
+    //    after the TTL.
+    let meta_cache_ms = if cli.no_cache {
+        0
+    } else {
+        // Saturate at the largest representable timeout instead of truncating:
+        // `--cache-ttl 4294967` must not come out as a 5-second cache.
+        cli.cache_ttl.saturating_mul(1000).min(u32::MAX as u64) as u32
+    };
     let mut vp = VolumeParams::new();
     vp.filesystem_name("GroveFs")
         .sector_size(4096)
         .sectors_per_allocation_unit(1)
         .max_component_length(255)
-        // Generous timeouts so a slow LAN round-trip is not mis-read as a hang.
+        // Generous volume timeout so a slow LAN round-trip is not mis-read as a
+        // hang; the metadata caches below are the mount's own `--cache-ttl`.
         .volume_info_timeout(3000)
-        .security_timeout(1000)
-        .dir_info_timeout(1000)
-        .file_info_timeout(1000)
+        .security_timeout(meta_cache_ms)
+        .dir_info_timeout(meta_cache_ms)
+        .file_info_timeout(meta_cache_ms)
         .case_preserved_names(true)
         .case_sensitive_search(false)
         .unicode_on_disk(true)
