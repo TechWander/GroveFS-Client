@@ -1,53 +1,108 @@
 grovefs-client prebuilt clients
-built: 2026-11-30
+built: 2026-12-01
 host: Linux 5.4.0-216-generic x86_64
 rustc: rustc 1.99.0 (b940084d7 2026-09-28)
 cargo: cargo 1.99.0 (5f94df478 2026-08-27)
-source: grovefs-client 678ed7b (fix(维度1/mid-op 重定向的错误语义): MetaError
-        新增 Shard 变体后补 Windows 侧映射; the two binaries, SHA256SUMS.txt
-        and this file are the release artifacts in this drop)
-        against sibling grovefs kernel at 330fffd (master; the audit of
-        87fc57e..330fffd - 50 kernel commits - touches src/remote/** only
-        (+8887/-617 over five files: meta.rs, meta/epoll.rs,
-        meta/server_ext.rs, meta/shard.rs, server.rs); fs_impl, layout and
-        manager are untouched, and this time there IS a protocol delta:
-        E_SHARD went from "never produced server-side" to real)
+source: grovefs-client e38d79c (docs(client): 三份文档跟上这九笔改动后的
+        能力面、边界与计数; 678ed7b..e38d79c is 13 commits, ten of them
+        one review round - 39ea8dd rename passthrough, 0c2576e
+        search-pattern filtering, fb5422d symlink presentation,
+        196768b style, 419de82 win CLI capability parity, 591fab5 checked
+        timestamps, c566218 mac unmount report, 0241755
+        never-materialized object reads as EOF, a83b918 + e38d79c docs -
+        and the other three 10aa69e (bilingual README rewrite),
+        d191f3d (license metadata) and e9d7bee (the previous dist drop,
+        which shipped the 678ed7b binaries); the two binaries,
+        SHA256SUMS.txt and this file are the release artifacts here)
+        against sibling grovefs kernel at 07abe7d (master; the audit of
+        330fffd..07abe7d - 32 kernel commits - reaches these shells
+        through exactly two client-linked files: src/remote/client.rs
+        +46/-12 and src/backend/mod.rs +89/-0, plus src/remote/meta.rs
+        making E_SHARD pub (no behaviour change). Everything else in
+        that range is server-side (HA peer auth, OP_TRUNC frame decode,
+        byte-range lock release, GC fail-closed, sharded fsync, apikey
+        TTL parsing, import pruning) and cannot be observed from a
+        client binary. NO wire change: M_OPEN's ack layout is
+        untouched across this range, so this drop still talks to
+        servers built at 330fffd and at 07abe7d alike)
 profile: release, lto=true, stripped
 grovefs-mac: Linux build, fuser pure-Rust mount (macOS build needs macFUSE 4.x)
 grovefs-win: Linux build, cfg(not(windows)) stub, no WinFsp FFI
-what changed vs the previous drop (bb76a9f @ kernel 87fc57e):
-  * the wire: E_SHARD (11) is now really produced server-side - the server
-    answers M_OPEN with it (carrying the home address) when the view lives
-    on another instance, and sends it mid-op when it stops serving a view.
-    The kernel's client library follows the redirect inside round_trip and
-    decodes a redirect-without-address as the routing failure
-    MetaError::Shard; BOTH shells inherit all of that unchanged via the
-    path dependency on ../../grovefs (grovefs 1a427ac/eb1b904 + the
-    client-library half of the shard series).
-  * grovefs-win src/mapping.rs (678ed7b): MetaError::Shard(_) maps to
-    STATUS_BAD_NETWORK_PATH (0xC00000BE / -1073741634), the honest NTSTATUS
-    for "the name resolves elsewhere" - a sharded fleet now surfaces as a
-    routing status on Windows instead of a generic db fault.
-  * grovefs-mac needs no code change: the shell prints MetaError::Shard's
-    routing-failure sentence verbatim.
+what changed vs the previous drop (678ed7b @ kernel 330fffd):
+  * BOTH shells inherit the kernel's parallel-large-read fix (0fa72db):
+    RemoteBackend::read_chunked used to hand back `nslices * READ_CHUNK`
+    bytes when the requested range ran past EOF, so a client-side read
+    over the end of a file got a tail of bytes that do not exist on the
+    server. It now trims to the high-water mark of bytes actually
+    reached (max, not sum - a short slice in the middle is a hole, not a
+    cutoff - and an empty slice proves nothing). Pinned kernel-side by
+    grovefs 0fa72db's `remote_chunked_read_past_eof_reports_the_true_
+    length`; note the chunked path only engages at >= READ_CHUNK (1 MiB,
+    client.rs:40), and every file the board below touches is far smaller,
+    so that run does NOT assert this fix - it is inherited by link, not
+    by observation, in this drop.
+  * grovefs-win CLI (419de82): it now accepts `--layout FILE`,
+    `--no-cache` and `--cache-ttl SECS`, so the Windows shell parses the
+    same flag set as the mac shell and the kernel mount. The stub in
+    this drop therefore prints them in `--help`; the previous drop's
+    rejected `--layout` as an unknown argument.
+  * grovefs-win mount semantics, SOURCE ONLY - not exercisable here:
+    rename passes the caller's replace_if_exists through to the
+    backend's noreplace flag (39ea8dd), read_directory filters entries
+    by the Win32 search pattern (0c2576e), symlink nodes are presented
+    as the entry they name instead of an empty unopenable file
+    (fb5422d), absurd timestamps saturate instead of panicking the
+    driver callback (591fab5), and a node whose object was never
+    materialized reads as EOF / flushes clean instead of answering an
+    I/O error (0241755). This host has no Windows and no WinFsp, so
+    these rest on the Linux-side mapping tests plus the offline
+    x86_64-pc-windows-gnu type gate - see the two probe notes below.
+  * grovefs-mac (c566218): a refused unmount on Ctrl-C is no longer
+    swallowed - the handler prints "unmount on Ctrl-C FAILED: ..." with
+    the mount point it could not release and the diskutil remedy. The
+    mount itself behaves identically; only the failure report is new,
+    and on Linux (where this binary is mounted for the board) the
+    unmounter path taken is fuser's, so the string is present but the
+    macFUSE-specific refusal it was written for cannot be reproduced.
 regression: `cargo test --workspace` from this source tree: grovefs-mac
-        9 tests and grovefs-win 19 tests (11 mapping + 7 roster/bootstrap
-        + 1 env-key precedence; the Shard arm is pinned by two assertions
-        inside those counts, including known_status_codes_match_microsoft_
-        values holding -1073741634i32).
+        9 tests and grovefs-win 26 tests (17 mapping + 7 roster/bootstrap
+        + 1 env-key precedence + 1 cache/lens CLI contract; the new
+        behaviours are pinned inside those counts by
+        a_rename_that_may_not_replace_reaches_the_backend_as_noreplace,
+        a_directory_pattern_filters_the_enumeration,
+        a_symlink_is_presented_as_the_entry_it_names,
+        a_broken_or_looping_link_is_not_a_file,
+        an_absurd_timestamp_saturates_instead_of_breaking_the_mount and
+        only_a_missing_object_reads_as_nothing_written). Host clippy and
+        `cargo clippy -p grovefs-win --target x86_64-pc-windows-gnu
+        --all-targets -- -D warnings` both clean (the latter through
+        win/vendor/winfsp-api-mirror as a temporary workspace patch;
+        Cargo.toml and Cargo.lock are NOT part of this drop).
 negative control (per binary CONTENT, not path/timestamp): grovefs-mac
-        carries the err_from_code routing-failure sentence "check the
-        shard placement rows" (added to the kernel after 87fc57e); the
-        previous drop's binaries carry no such sentence. grovefs-win has
-        NO string trace of the mapping arm - a numeric NTSTATUS compiles
-        to immediates, and LTO drops err_from_code's sentence from the
-        remote-only dependency graph entirely - so its generation is
-        pinned by SHA256SUMS.txt plus the two mapping tests above, NOT by
-        a grep. Cross-version checks: grep grovefs-mac for the sentence;
-        for grovefs-win trust the hash + the test suite.
+        carries the new handler sentence "unmount on Ctrl-C FAILED" -
+        0 hits in the previous drop's binary, 1 here; it still carries
+        the two probes from the drop before that ("view-definition
+        tail", "check the shard placement rows"), so this drop does not
+        silently regress the M_OPEN tail parse or the E_SHARD routing
+        sentence. grovefs-win carries "--cache-ttl" help text
+        ("WinFsp may cache") and "Presentation overlay" - both 0 in the
+        previous drop, 1 here - which pins its CLI half. Its MOUNT half
+        has NO string trace: the changed code is behind `#[cfg(windows)]`
+        and never compiles into a Linux stub, so that generation is
+        pinned by SHA256SUMS.txt plus the mapping tests above, NOT by a
+        grep. Cross-version checks: grep grovefs-mac for the handler
+        sentence, grovefs-win for "WinFsp may cache"; for the win mount
+        behaviour trust the hash + the test suite.
 e2e: sibling grovefs tree's `.build-bin/test_client.sh` (client binary =
-        this drop's grovefs-mac, sha256 f8dce12612543812...) against live
-        server pairs: 54 assertions, pass=54 fail=0 (log kept at grovefs
-        .build-bin/client_1130.out) - SQLite and PG control planes, one
-        tree two clients, unknown-view refusal, token gate, DAC gate,
-        view kinds (FORK structure / DERIVED read-only), API-key wire gate.
+        this drop's grovefs-mac, sha256 6f1655bf999c88c6...) against live
+        server pairs built from kernel 07abe7d: 54 assertions,
+        pass=54 fail=0 (log kept at grovefs .build-bin/client_1201.out)
+        - SQLite and PG control planes, one tree two clients, unknown-view
+        refusal, token gate, DAC gate, view kinds (FORK structure /
+        DERIVED read-only), API-key wire gate, manager roster bootstrap.
+        One sub-assertion self-skipped in that run, as designed: the
+        PRE-DAC negative control needs PRE_DAC_REV pointing at a client
+        revision from before the DAC handshake, which was not set, so
+        section E proved the ADMIT half (capability latched from M_OPEN,
+        content round-trips, ungated pair still mounts) but not the
+        "old client is refused" half.

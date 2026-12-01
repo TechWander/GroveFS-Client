@@ -518,7 +518,11 @@ net use | findstr Grove                                   <span class="cmt"># Wi
 <span class="cmt"># release 且 strip 过的二进制里，错误文案仍在，可以当版本指纹用：</span>
 grep -c "view-definition tail" $C/dist/grovefs-mac
 <span class="out"># 1  = 当代（会读定义尾，也就带 DAC 重放）</span>
-<span class="out"># 0  = pre-DAC，在 --data-access-key 集群上会拒挂，在 fork 上会把内容挂成可写</span></code></pre>
+<span class="out"># 0  = pre-DAC，在 --data-access-key 集群上会拒挂，在 fork 上会把内容挂成可写</span>
+
+<span class="cmt"># 2026-12-01 那批加的两个指纹（旧批均为 0，本批均为 1）：</span>
+grep -c "unmount on Ctrl-C FAILED" $C/dist/grovefs-mac   <span class="cmt"># 1 = 卸载被拒会告警的那批</span>
+grep -c "WinFsp may cache"        $C/dist/grovefs-win   <span class="cmt"># 1 = win 壳认 --layout/--no-cache/--cache-ttl</span></code></pre>
 <div class="ok">为什么不拿时戳或文件名当版本判据：因为 <code>dist/</code> 会被重打，一个名字叫「旧版」的文件可能已经是新版。做负对照（验“旧客户端真的被拒”）时尤其重要：必须当场用内容探针确认它真的是旧的，否则那条断言会静默退化成恒真。</div>
 
 <h3 id="s43">4.3 v1 边界（不支持项）</h3>
