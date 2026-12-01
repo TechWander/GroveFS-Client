@@ -65,7 +65,7 @@ so on Linux they are **not** in the build graph at all:
 
 ```sh
 cd win
-cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 26 tests (17 mapping, 9 CLI/bootstrap/credential)
+cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 27 tests (18 mapping, 9 CLI/bootstrap/credential)
 ```
 
 (`cargo test -p grovefs-win` from the workspace root does the same.)
@@ -200,8 +200,11 @@ at mount with the server's refusal text rather than silently losing writes.
   offline `x86_64-pc-windows-gnu` type gate.
 * Path resolution costs one `lookup` per component (`mapping::resolve`), so a deep
   path is a burst of round trips and the walk is not atomic against a peer's
-  concurrent rename. Batched resolution (`M_READDIRP` / a tree dump) or a client
-  cache with invalidation safety would fix both; neither can be verified from this
+  concurrent rename. `rename` at least resolves BOTH parents in one shared-prefix
+  walk (`mapping::resolve_parents`), so a move inside one directory costs the same
+  chain as a single `stat` instead of two of them. Batched resolution
+  (`M_READDIRP` / a tree dump) or a client cache with invalidation safety would
+  fix the remaining cost and the atomicity; neither can be verified from this
   host, and an invalidation-unsafe cache is the worse failure of the two.
 * No NT ACLs: security is the server-side credential gate (`--token` /
   `--api-key`); files report existence + read-only attribute only.

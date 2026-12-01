@@ -202,6 +202,21 @@ pub fn deref(meta: &dyn MetaProvider, node: NodeInfo) -> Option<NodeInfo> {
     None // the chain did not end inside the budget: a loop, not a file
 }
 
+/// Look up one component under `parent` and report what it names.
+fn step(meta: &dyn MetaProvider, parent: i64, comp: &str) -> Option<NodeInfo> {
+    deref(meta, meta.lookup(parent, comp)?)
+}
+
+/// Continue a walk that is already standing in `parent` down `parts`, answering
+/// the inode it lands on. An empty `parts` is the current directory, so a walk
+/// of a one-component path's parent chain costs zero RPCs.
+fn walk(meta: &dyn MetaProvider, mut parent: i64, parts: &[String]) -> Option<i64> {
+    for comp in parts {
+        parent = step(meta, parent, comp)?.id;
+    }
+    Some(parent)
+}
+
 /// Walk the view tree from the root along `parts`, returning the final node.
 /// An empty `parts` resolves to the root. `None` if any component is missing.
 ///
@@ -211,25 +226,35 @@ pub fn resolve(meta: &dyn MetaProvider, parts: &[String]) -> Option<NodeInfo> {
     if parts.is_empty() {
         return meta.getattr(ROOT_INO);
     }
-    let mut parent = ROOT_INO;
-    let mut node = None;
-    for comp in parts {
-        let found = meta.lookup(parent, comp)?;
-        let found = deref(meta, found)?;
-        parent = found.id;
-        node = Some(found);
-    }
-    node
+    let parent = walk(meta, ROOT_INO, &parts[..parts.len() - 1])?;
+    step(meta, parent, &parts[parts.len() - 1])
 }
 
 /// Resolve the parent directory inode for a full path's components. A
 /// one-component path lives in the root; deeper paths resolve their prefix.
 /// `None` if the parent chain does not exist.
 pub fn parent_ino(meta: &dyn MetaProvider, parts: &[String]) -> Option<i64> {
-    if parts.len() <= 1 {
-        return Some(ROOT_INO);
-    }
-    Some(resolve(meta, &parts[..parts.len() - 1])?.id)
+    walk(meta, ROOT_INO, &parts[..parts.len().saturating_sub(1)])
+}
+
+/// Resolve the two parent directories of a rename in a single pass, walking the
+/// prefix the two paths share only once.
+///
+/// Calling [`parent_ino`] twice is the same shape and the same answer, but for
+/// the overwhelmingly common case — a move inside one directory, which is what
+/// `MoveFile` into the same folder and a pure rename both look like — it sends
+/// the whole `dir\dir\dir` chain to the meta-server twice back to back. Sharing
+/// the prefix halves that; two paths that fork at the root still walk each side
+/// in full, so the worst case is what the two-call version always cost.
+pub fn resolve_parents(meta: &dyn MetaProvider, a: &[String], b: &[String]) -> Option<(i64, i64)> {
+    let pa = &a[..a.len().saturating_sub(1)];
+    let pb = &b[..b.len().saturating_sub(1)];
+    let shared = pa.iter().zip(pb.iter()).take_while(|(x, y)| x == y).count();
+    let base = walk(meta, ROOT_INO, &pa[..shared])?;
+    Some((
+        walk(meta, base, &pa[shared..])?,
+        walk(meta, base, &pb[shared..])?,
+    ))
 }
 
 /// Match a directory entry against the Win32 search pattern the application
@@ -659,15 +684,28 @@ mod tests {
 
     use grovefs::meta::{LockConflict, LockType};
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Enough of [`MetaProvider`] to walk a tree. The mutating half is
     /// `unimplemented!` on purpose: a resolution test must not be able to write,
     /// and if one ever does, the panic names the test that tried.
+    ///
+    /// `lookups` counts the RPCs a walk actually sent, so a test can assert the
+    /// cost of a resolution and not only its answer. Atomic, because
+    /// [`MetaProvider`] is `Send + Sync`.
     struct Tree {
         nodes: HashMap<i64, NodeInfo>,
+        lookups: AtomicUsize,
     }
 
     impl Tree {
+        /// The lookups since the last `reset_lookups`.
+        fn lookups(&self) -> usize {
+            self.lookups.load(Ordering::Relaxed)
+        }
+        fn reset_lookups(&self) {
+            self.lookups.store(0, Ordering::Relaxed);
+        }
         fn add(&mut self, id: i64, parent: i64, name: &str, kind: NodeKind, link: Option<&str>) {
             let mut n = node(id, kind, 0o644, 7);
             n.parent_id = parent;
@@ -684,6 +722,7 @@ mod tests {
 
     impl MetaProvider for Tree {
         fn lookup(&self, parent: i64, name: &str) -> Option<NodeInfo> {
+            self.lookups.fetch_add(1, Ordering::Relaxed);
             self.nodes
                 .values()
                 .find(|n| n.parent_id == parent && n.name == name)
@@ -787,6 +826,7 @@ mod tests {
     fn linked() -> Tree {
         let mut t = Tree {
             nodes: HashMap::new(),
+            lookups: AtomicUsize::new(0),
         };
         t.add(ROOT_INO, ROOT_INO, "", NodeKind::Dir, None);
         t.add(2, ROOT_INO, "a", NodeKind::Dir, None);
@@ -856,5 +896,84 @@ mod tests {
                 .count(),
             7
         );
+    }
+
+    /// A rename's two parents resolved in one walk must answer exactly what two
+    /// `parent_ino` calls answer — and for the case a move really is (same
+    /// directory, or a shared top), send fewer lookups.
+    #[test]
+    fn rename_walks_the_shared_parent_only_once() {
+        let mut t = Tree {
+            nodes: HashMap::new(),
+            lookups: AtomicUsize::new(0),
+        };
+        t.add(ROOT_INO, ROOT_INO, "", NodeKind::Dir, None);
+        t.add(2, ROOT_INO, "d1", NodeKind::Dir, None);
+        t.add(3, 2, "d2", NodeKind::Dir, None);
+        t.add(4, 3, "d3", NodeKind::Dir, None);
+        t.add(5, 2, "side", NodeKind::Dir, None);
+        t.add(10, 4, "f.txt", NodeKind::Regular, None);
+
+        let cases = [
+            // A move inside one directory: the two parent chains are identical.
+            (
+                parts(&["d1", "d2", "d3", "f.txt"]),
+                parts(&["d1", "d2", "d3", "g.txt"]),
+            ),
+            // A move into a sibling: only `d1` is shared.
+            (
+                parts(&["d1", "d2", "d3", "f.txt"]),
+                parts(&["d1", "side", "g.txt"]),
+            ),
+            // Two names in the view root: nothing to walk on either side.
+            (parts(&["f.txt"]), parts(&["g.txt"])),
+            // A target whose parent chain does not exist.
+            (
+                parts(&["d1", "d2", "d3", "f.txt"]),
+                parts(&["nope", "g.txt"]),
+            ),
+            // A source whose parent chain dies: the two-call shape errors out, and
+            // so must one shared walk.
+            (
+                parts(&["d1", "gone", "f.txt"]),
+                parts(&["d1", "side", "g.txt"]),
+            ),
+        ];
+        for (a, b) in &cases {
+            t.reset_lookups();
+            // What `fs.rs` used to do: resolve each side on its own, and fail the
+            // rename if either chain is absent.
+            let two = match (parent_ino(&t, a), parent_ino(&t, b)) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
+            let cost_two = t.lookups();
+            t.reset_lookups();
+            let one = resolve_parents(&t, a, b);
+            let cost_one = t.lookups();
+            assert_eq!(
+                one, two,
+                "one shared walk must answer like two `parent_ino` calls: {a:?} -> {b:?}"
+            );
+            assert!(
+                cost_one <= cost_two,
+                "never more round trips than the two-call shape: {a:?} -> {b:?}"
+            );
+        }
+
+        // The saving, spelled out: three components on each side of an in-place
+        // move is six lookups as two walks, three as one.
+        let a = parts(&["d1", "d2", "d3", "f.txt"]);
+        let b = parts(&["d1", "d2", "d3", "g.txt"]);
+        t.reset_lookups();
+        assert_eq!(resolve_parents(&t, &a, &b), Some((4, 4)));
+        assert_eq!(
+            t.lookups(),
+            3,
+            "a move inside one directory walks its parent chain once, not twice"
+        );
+        t.reset_lookups();
+        let _ = (parent_ino(&t, &a), parent_ino(&t, &b));
+        assert_eq!(t.lookups(), 6, "which is what the two-call shape cost");
     }
 }

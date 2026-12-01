@@ -432,15 +432,18 @@ impl FileSystemContext for GroveWinFs {
             .last()
             .cloned()
             .ok_or_else(|| nt(mapping::STATUS_INVALID_PARAMETER))?;
-        let old_parent = mapping::parent_ino(&*self.meta, &old_parts)
-            .ok_or_else(|| nt(mapping::STATUS_OBJECT_PATH_NOT_FOUND))?;
         let new_parts = Self::parts(new_file_name);
         let new_name = new_parts
             .last()
             .cloned()
             .ok_or_else(|| nt(mapping::STATUS_INVALID_PARAMETER))?;
-        let new_parent = mapping::parent_ino(&*self.meta, &new_parts)
-            .ok_or_else(|| nt(mapping::STATUS_OBJECT_PATH_NOT_FOUND))?;
+        // Both parents in one walk: a move inside one directory is the common
+        // case, and two `parent_ino` calls would send that identical chain to
+        // the meta-server twice. A missing chain on either side still answers
+        // `STATUS_OBJECT_PATH_NOT_FOUND`, as before.
+        let (old_parent, new_parent) =
+            mapping::resolve_parents(&*self.meta, &old_parts, &new_parts)
+                .ok_or_else(|| nt(mapping::STATUS_OBJECT_PATH_NOT_FOUND))?;
         // GroveFS rename: pass the caller's own intent through. `MoveFileEx`
         // without MOVEFILE_REPLACE_EXISTING (and plain `MoveFile`) means "fail if
         // the target exists"; hardcoding `noreplace = false` here used to
