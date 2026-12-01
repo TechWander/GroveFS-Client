@@ -367,8 +367,21 @@ fn run(cli: &Cli) -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     let mut unmounter = session.unmount_callable();
+    let mounted_at = mountpoint.clone();
     ctrlc::set_handler(move || {
-        let _ = unmounter.unmount();
+        // A refused unmount is not nothing: the process is about to exit while
+        // macFUSE still holds the mount point, which is exactly the stale volume
+        // every later mount (and Finder) trips over. The handler has nowhere to
+        // propagate an error, so the floor is one loud line saying so and naming
+        // the way out — with the real path in it, so the fix is pasteable.
+        if let Err(e) = unmounter.unmount() {
+            eprintln!(
+                "grovefs-mac: unmount on Ctrl-C FAILED: {e} — {} is likely still mounted; \
+                 force it off (`diskutil unmount force {}`) before remounting",
+                mounted_at.display(),
+                mounted_at.display(),
+            );
+        }
     })?;
 
     eprintln!(
