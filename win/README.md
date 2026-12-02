@@ -65,7 +65,7 @@ so on Linux they are **not** in the build graph at all:
 
 ```sh
 cd win
-cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 27 tests (18 mapping, 9 CLI/bootstrap/credential)
+cargo test          # builds the grovefs `remote-only` seam + mapping + CLI contract, runs 30 tests (21 mapping, 9 CLI/bootstrap/credential)
 ```
 
 (`cargo test -p grovefs-win` from the workspace root does the same.)
@@ -83,19 +83,25 @@ MSVC / LLVM-MinGW，沙箱里造不出来。替代办法：用 cargo 的 `[patch
 `winfsp-0.13.2+winfsp-2.1` 源码），让 `#[cfg(windows)]` 代码进入类型检查：
 
 ```sh
-cd win
-# 临时取消 Cargo.toml 里那两行注释：
+# 补丁必须落在工作区根 Cargo.toml（本仓的根是 `grovefs-client/Cargo.toml`）：
+# cargo 对非根成员的 [patch.crates-io] 只打印一句
+# “patch for the non root package will be ignored” 然后照旧去编真 winfsp-sys。
+cd grovefs-client
+# 临时加上两行：
 #   [patch.crates-io]
-#   winfsp = { path = "vendor/winfsp-api-mirror" }
-cargo check --target x86_64-pc-windows-gnu   # 编译 fs.rs + main.rs 挂载路径
-# ⚠ 检查完必须重新注释掉：stub 没有 FFI，链接出来的二进制无法服务 IRP。
+#   winfsp = { path = "win/vendor/winfsp-api-mirror" }
+cargo check --target x86_64-pc-windows-gnu -p grovefs-win   # 编译 fs.rs + main.rs 挂载路径
+cargo check --target x86_64-pc-windows-msvc -p grovefs-win  # 另一个窗口 ABI 面
+# ⚠ 检查完必须删掉那两行：stub 没有 FFI，链接出来的二进制无法服务 IRP。
 ```
 
-这一步**确实抓出了两个真机构建也会撞的编译错误**（因为 stub 忠实复刻了真实约
+这一步**确实抓出过三个真机构建也会撞的编译错误**（因为 stub 忠实复刻了真实约
 束）：`let mut di = DirInfo::new()` 的 const 泛型 `BUFFER_SIZE` 不参与推断、必须
 钉死为 `DirInfo::<255>::new()`；`host.mount(&MountPoint::NextFreeDrive)` 应
 按值传 `MountPoint::NextFreeDrive`（`&'b M: Into<MountPoint<'b>>` 的 HRTB 会拒绝
-双重引用）。它验证 trait 签名、字段名、`Sync` bound 与泛型推断，**唯一验证不到
+双重引用）；以及给 `mapping::node_attrs` 加长度参数时漏改的
+`get_security_by_name` 调用点——`fs.rs` 不在 Linux 默认构建图里，漏掉一处只有
+这道门能发现。它验证 trait 签名、字段名、`Sync` bound 与泛型推断，**唯一验证不到
 的是与真 crate 的 ABI 链接**——那仍需下面的真实 Windows 构建。
 
 ## Building for real on Windows
@@ -233,6 +239,25 @@ at mount with the server's refusal text rather than silently losing writes.
   success for `NotFound` only (`mapping::object_never_written`); every other
   backend error still reaches the application, so a dead data server is not
   reported as an empty file.
+* **A file's length comes from the data plane, never from the tree.** The `node`
+  schema has no size column, and the meta engine's finalize answers 0 for every
+  regular file (`MetaEngine::finalize`, pinned by grovefs's
+  `finalize_batch_matches_scalar_finalize` ground truth `("solo", (1, 0))`) — the
+  bytes are the only truth. So every `FileInfo` this volume fills measures its
+  object with `backend.len` (`GroveWinFs::object_len`), the same thing the kernel
+  mount's `build_attr` does; reporting the stored row instead would show every
+  file on the volume as 0 bytes. The cost is one `OP_LEN` round trip per
+  measured file, including per entry of a fresh `read_directory` enumeration —
+  the same per-entry cost the Linux `readdir` already pays, and the same
+  batching opportunity (`RemoteBackend::batch_len`, one RPC for a whole tree, is
+  not on the `StorageBackend` trait a client holds). A data server that does not
+  answer falls back to the stored 0 rather than failing the callback, which is
+  the answer for a file nobody has written.
+* `set_basic_info` persists only the timestamps the caller actually set: a null
+  `FILETIME` is WinFsp's "do not change this one" (`SetFileTime(h, NULL, NULL,
+  &wt)` arrives with two of the three zero), and converting that 0 would file
+  the entry at 1970-01-01. The access time is also no longer written from the
+  write time — see `mapping::basic_info_times`.
 
 [`MetaProvider`]: ../../grovefs/src/meta.rs
 [`StorageBackend`]: ../../grovefs/src/backend/mod.rs
