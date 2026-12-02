@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use grovefs::backend::StorageBackend;
-use grovefs::meta::{MetaProvider, NodeInfo};
+use grovefs::meta::{MetaProvider, NodeInfo, NodeKind};
 
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -95,9 +95,12 @@ impl GroveWinFs {
         name.to_string_lossy().into_owned()
     }
 
-    /// Copy a node's WinFsp-facing integers into a `FileInfo`.
-    fn fill(node: &NodeInfo, fi: &mut FileInfo) {
-        let a = mapping::node_attrs(node);
+    /// Copy a node's WinFsp-facing integers into a `FileInfo`, measuring the
+    /// object first: the tree stores no length for a regular file (see
+    /// [`mapping::node_attrs`]), so a fill that skipped the data plane handed
+    /// the driver 0 for every file on the volume.
+    fn fill(&self, node: &NodeInfo, fi: &mut FileInfo) {
+        let a = mapping::node_attrs(node, self.object_len(node));
         fi.file_attributes = a.file_attributes;
         fi.reparse_tag = 0;
         fi.file_size = a.size;
@@ -109,6 +112,21 @@ impl GroveWinFs {
         fi.index_number = a.index_number;
         fi.hard_links = a.hard_links;
         fi.ea_size = 0;
+    }
+
+    /// The byte count of the object behind `node`, or `None` where there is no
+    /// object to measure (a directory, a symlink, a node with no `data_ref`) or
+    /// the data server did not answer. `read` treats the same silence as an
+    /// empty file, so `None` — which falls back to the stored value, 0 — is the
+    /// consistent answer for a file whose bytes are not there yet.
+    fn object_len(&self, node: &NodeInfo) -> Option<u64> {
+        match node.kind {
+            NodeKind::Regular => node
+                .data_ref
+                .as_deref()
+                .and_then(|k| self.backend.len(k).ok()),
+            _ => None,
+        }
     }
 
     /// Refuse a mutation of `m`'s kind, given this volume's two read-only flags.
@@ -182,7 +200,12 @@ impl FileSystemContext for GroveWinFs {
             Some(node) => Ok(FileSecurity {
                 reparse: false,
                 sz_security_descriptor: 0,
-                attributes: mapping::node_attrs(&node).file_attributes,
+                // `None`, not a measurement: a security descriptor carries
+                // existence and attribute bits only, and the mode-derived
+                // read-only flag is the half of `node_attrs` that needs no
+                // object — so this hot path (WinFsp calls it on every open)
+                // stays free of a data-plane round trip.
+                attributes: mapping::node_attrs(&node, None).file_attributes,
             }),
             None => Err(nt(mapping::STATUS_OBJECT_NAME_NOT_FOUND)),
         }
@@ -198,7 +221,7 @@ impl FileSystemContext for GroveWinFs {
         let node = self
             .resolve(file_name)
             .ok_or_else(|| nt(mapping::STATUS_OBJECT_NAME_NOT_FOUND))?;
-        Self::fill(&node, file_info.as_mut());
+        self.fill(&node, file_info.as_mut());
         Ok(Self::open_ctx(&node))
     }
 
@@ -276,7 +299,7 @@ impl FileSystemContext for GroveWinFs {
                 .ok_or_else(|| nt(mapping::STATUS_INTERNAL_ERROR))?
         };
 
-        Self::fill(&node, file_info.as_mut());
+        self.fill(&node, file_info.as_mut());
         Ok(Self::open_ctx(&node))
     }
 
@@ -314,7 +337,7 @@ impl FileSystemContext for GroveWinFs {
             .map_err(FspError::from)? as u64;
         // Reflect the fresh size/mtime so the driver caches the updated view.
         if let Some(node) = self.meta.getattr(context.ino) {
-            Self::fill(&node, file_info);
+            self.fill(&node, file_info);
         } else {
             file_info.file_size = offset + written;
             file_info.last_write_time = mapping::unix_secs_to_filetime(mapping::now_unix_secs());
@@ -327,7 +350,7 @@ impl FileSystemContext for GroveWinFs {
             .meta
             .getattr(context.ino)
             .ok_or_else(|| nt(mapping::STATUS_OBJECT_NAME_NOT_FOUND))?;
-        Self::fill(&node, file_info);
+        self.fill(&node, file_info);
         Ok(())
     }
 
@@ -353,7 +376,7 @@ impl FileSystemContext for GroveWinFs {
                 // 255 = the crate's default DirInfo name-buffer size; the const
                 // generic does not participate in inference and must be pinned.
                 let mut di = DirInfo::<255>::new();
-                Self::fill(&node, di.file_info_mut());
+                self.fill(&node, di.file_info_mut());
                 di.set_name(&node.name)?;
                 lock.write(&mut di)?;
             }
@@ -375,7 +398,7 @@ impl FileSystemContext for GroveWinFs {
             .truncate(key, new_size)
             .map_err(FspError::from)?;
         if let Some(node) = self.meta.getattr(context.ino) {
-            Self::fill(&node, file_info);
+            self.fill(&node, file_info);
         } else {
             file_info.file_size = new_size;
             file_info.allocation_size = new_size;
@@ -390,17 +413,21 @@ impl FileSystemContext for GroveWinFs {
         context: &Self::FileContext,
         _file_attributes: u32,
         _creation_time: u64,
-        _last_access_time: u64,
+        last_access_time: u64,
         last_write_time: u64,
         _last_change_time: u64,
         file_info: &mut FileInfo,
     ) -> Result<()> {
         self.check_writable()?;
-        // Convert the Windows timestamp back to Unix seconds and persist mtime.
-        let secs = mapping::filetime_to_unix_secs(last_write_time);
-        self.meta.set_times(context.ino, Some(secs), Some(secs));
+        // Convert the timestamps the caller actually set and persist them. A
+        // null FILETIME is WinFsp's "unchanged", so it must not reach the tree
+        // as an epoch timestamp, and the access time keeps its own value rather
+        // than being written from the write time (see `mapping::basic_info_times`
+        // for the request shape this comes from).
+        let (atime, mtime) = mapping::basic_info_times(last_access_time, last_write_time);
+        self.meta.set_times(context.ino, atime, mtime);
         if let Some(node) = self.meta.getattr(context.ino) {
-            Self::fill(&node, file_info);
+            self.fill(&node, file_info);
         }
         Ok(())
     }

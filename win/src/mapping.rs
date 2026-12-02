@@ -322,12 +322,27 @@ pub struct FileAttrs {
     pub hard_links: u32,
 }
 
-/// Build the [`FileAttrs`] for a node: directory vs. read-only bits, the size
-/// (0 for directories), `FILETIME`-converted timestamps, and the inode id as
-/// the FS-assigned `index_number` (a stable, per-view-unique reference).
-pub fn node_attrs(node: &NodeInfo) -> FileAttrs {
+/// Build the [`FileAttrs`] for a node: directory vs. read-only bits, the size,
+/// `FILETIME`-converted timestamps, and the inode id as the FS-assigned
+/// `index_number` (a stable, per-view-unique reference).
+///
+/// `obj_len` is the object's byte count as measured on the DATA plane, or
+/// `None` when there is nothing to measure (a directory, a symlink, a node
+/// with no key) or the data server did not answer. It is a parameter and not
+/// `node.size` because the tree does not know a file's length: the `node`
+/// schema has no size column at all, and both finalize paths of the meta
+/// engine answer 0 for every regular file (pinned by grovefs's
+/// `finalize_batch_matches_scalar_finalize`, whose ground truth is
+/// `("solo", (1, 0))` for a written file). The kernel mount measures the
+/// object instead of trusting the row (`fs_impl::build_attr` calls
+/// `backend.len`), and a mount that skipped that step reported every file on
+/// the volume as 0 bytes — an empty listing in Explorer and a
+/// `GetFileInformationByHandle` that ends a copy before it starts. When the
+/// measurement is unavailable the stored value is still the honest fallback:
+/// 0 is the right answer for the file whose object was never written.
+pub fn node_attrs(node: &NodeInfo, obj_len: Option<u64>) -> FileAttrs {
     let is_dir = node.kind == NodeKind::Dir;
-    let size = if is_dir { 0 } else { node.size };
+    let size = if is_dir { 0 } else { obj_len.unwrap_or(node.size) };
     let mut file_attributes = 0u32;
     if is_dir {
         file_attributes |= FILE_ATTRIBUTE_DIRECTORY;
@@ -346,6 +361,24 @@ pub fn node_attrs(node: &NodeInfo) -> FileAttrs {
         index_number: node.id as u64,
         hard_links: node.nlink.min(u32::MAX as u64) as u32,
     }
+}
+
+/// The Unix seconds a WinFsp `set_basic_info` request actually asks to change,
+/// as `(atime, mtime)` in the order [`MetaProvider::set_times`] takes them.
+///
+/// A null `FILETIME` (0) is WinFsp's "the caller did not set this field" — what
+/// `SetFileTime(h, NULL, NULL, &wt)` arrives as for the two untouched stamps.
+/// Running that 0 through [`filetime_to_unix_secs`] yields 1970-01-01, so a
+/// request that only wanted a new write time used to file the entry under the
+/// epoch instead; and because the same converted value was passed for BOTH
+/// fields, every such request also overwrote the access time with the write
+/// time. `None` is what the provider documents as "leave that column alone"
+/// (`MetaEngine::set_times` only issues an UPDATE for a field it was given).
+pub fn basic_info_times(last_access: u64, last_write: u64) -> (Option<i64>, Option<i64>) {
+    (
+        (last_access != 0).then(|| filetime_to_unix_secs(last_access)),
+        (last_write != 0).then(|| filetime_to_unix_secs(last_write)),
+    )
 }
 
 /// The `noreplace` bit GroveFS' `M_RENAME` wants for a WinFsp rename request.
@@ -594,8 +627,41 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_gets_no_size_even_when_measured() {
+        // A `len` answer is always about an object, and a directory has none:
+        // the Windows zero-length directory wins over whatever is handed in.
+        let a = node_attrs(&node(7, NodeKind::Dir, 0o755, 4096), Some(99));
+        assert_eq!(a.size, 0);
+    }
+
+    #[test]
+    fn a_regular_file_reports_the_measured_object_length() {
+        // The row carries no size for a regular file, so a mount that showed
+        // `node.size` showed an entire volume of empty files.
+        let stored = node(9, NodeKind::Regular, 0o644, 123);
+        assert_eq!(node_attrs(&stored, Some(4096)).size, 4096);
+        // No measurement is not a measurement of zero: the stored value stays.
+        assert_eq!(node_attrs(&stored, None).size, 123);
+    }
+
+    #[test]
+    fn set_basic_info_only_changes_the_timestamps_it_was_given() {
+        let real = 1_700_000_000i64;
+        let wt = unix_secs_to_filetime(real);
+        // `SetFileTime(h, NULL, NULL, &wt)`: a null field means "leave it
+        // alone", not "set it to 1970-01-01".
+        assert_eq!(basic_info_times(0, wt), (None, Some(real)));
+        // Both stamps arrive: each keeps its own value, so the access time is
+        // no longer overwritten with the write time.
+        let at = unix_secs_to_filetime(real + 40);
+        assert_eq!(basic_info_times(at, wt), (Some(real + 40), Some(real)));
+        // An attribute-only update carries no times and changes nothing.
+        assert_eq!(basic_info_times(0, 0), (None, None));
+    }
+
+    #[test]
     fn directory_gets_dir_attribute_and_zero_size() {
-        let a = node_attrs(&node(7, NodeKind::Dir, 0o755, 4096));
+        let a = node_attrs(&node(7, NodeKind::Dir, 0o755, 4096), None);
         assert!(a.is_dir);
         assert_eq!(a.file_attributes, FILE_ATTRIBUTE_DIRECTORY);
         assert_eq!(a.size, 0);
@@ -604,7 +670,7 @@ mod tests {
 
     #[test]
     fn writable_regular_file_has_no_attribute_bits() {
-        let a = node_attrs(&node(9, NodeKind::Regular, 0o644, 123));
+        let a = node_attrs(&node(9, NodeKind::Regular, 0o644, 123), None);
         assert!(!a.is_dir);
         assert_eq!(a.file_attributes, 0);
         assert_eq!(a.size, 123);
@@ -612,13 +678,13 @@ mod tests {
 
     #[test]
     fn no_owner_write_mode_sets_readonly() {
-        let a = node_attrs(&node(3, NodeKind::Regular, 0o444, 5));
+        let a = node_attrs(&node(3, NodeKind::Regular, 0o444, 5), None);
         assert_eq!(a.file_attributes, FILE_ATTRIBUTE_READONLY);
     }
 
     #[test]
     fn timestamps_are_filetimes() {
-        let a = node_attrs(&node(1, NodeKind::Regular, 0o644, 0));
+        let a = node_attrs(&node(1, NodeKind::Regular, 0o644, 0), None);
         assert_eq!(a.last_write_time, unix_secs_to_filetime(1_700_000_000));
         assert_eq!(a.creation_time, unix_secs_to_filetime(1_700_000_002));
     }

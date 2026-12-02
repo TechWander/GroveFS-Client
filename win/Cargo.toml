@@ -42,13 +42,14 @@ winfsp = "0.13.2"
 ctrlc = "3"
 
 # TEMP (verification only): API-mirror cross-check on hosts without
-# libclang/WinFsp/MSVC. Uncomment ONLY to run
-#   cargo check --target x86_64-pc-windows-gnu
-# to type-check the cfg(windows) code; MUST stay commented for any real Windows
-# build (the stub has no FFI — a binary linked against it cannot serve IRPs).
-# See README "离线类型检查".
-# [patch.crates-io]
-# winfsp = { path = "vendor/winfsp-api-mirror" }
+# libclang/WinFsp/MSVC. The `[patch.crates-io]` block has to live in the
+# WORKSPACE ROOT (`../Cargo.toml`) — cargo ignores a member-level patch with a
+# single "patch for the non root package will be ignored" warning and then
+# builds the real `winfsp-sys`, which is exactly the bindgen dependency this
+# gate exists to avoid. See README "离线类型检查" for the two lines and the
+# `cargo check --target x86_64-pc-windows-gnu -p grovefs-win` command, and keep
+# the patch OUT of any real Windows build (the stub has no FFI, so a binary
+# linked against it cannot serve IRPs).
 
 # NOTE: there are deliberately NO [build-dependencies]. The delay-load link
 # flags WinFsp requires are emitted by `build.rs` from raw `cargo:rustc-link-*`
