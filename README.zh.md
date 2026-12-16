@@ -9,7 +9,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS-Client?style=social)](https://github.com/TechWander/GroveFS-Client/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs-client?style=social)](https://gitee.com/techwanderer/grovefs-client/stargazers)
 
-[中文](README.zh.md) · [English](README.md) · [完整使用手册](docs/usage.html) · [GroveFS 主项目](https://github.com/TechWander/GroveFS) · [GitHub Issues](https://github.com/TechWander/GroveFS-Client/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs-client/issues)
+[English](README.md) · [完整使用手册](docs/usage.zh.md) · [GroveFS 主项目](https://github.com/TechWander/GroveFS) · [GitHub Issues](https://github.com/TechWander/GroveFS-Client/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs-client/issues)
 
 > **GroveFS 的 macOS 与 Windows 原生客户端：像本地目录一样挂载远程视图，不在客户端保存权威元数据或文件数据。**
 
@@ -22,7 +22,7 @@
 
 两个客户端连接同一套 GroveFS 服务端协议：`meta-server` 提供权威视图树，`data-server` 提供文件字节。客户端不启动本地元数据库，不保存 `blocks/`，也不需要 NFS。
 
-完整参数、三道准入闸门、视图类型与排障细节见自包含页面 [`docs/usage.html`](docs/usage.html)。
+完整参数、三道准入闸门、视图类型与排障细节见中英双份页面 [`docs/usage.md`](docs/usage.md) / [`docs/usage.zh.md`](docs/usage.zh.md)。
 
 ## 为什么选择 grovefs-client
 
@@ -456,8 +456,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 提交代码时请：
 
 - 保持中文与英文文档同步；
-- CLI 或协议变化时同步 `docs/usage.html`、`mac/README.md`、`win/README.md`；
-- 修改测试数量时同步根 README、`docs/usage.html` 与 `win/README.md` 中的计数；
+- CLI 或协议变化时同步 `docs/usage.zh.md` 与其英文版 `docs/usage.md`、`mac/README.md`、`win/README.md`；
+- 修改测试数量时同步根 README、`docs/usage.zh.md` 与 `win/README.md` 中的计数；
 - 挂载行为或握手变化时重打 `dist/`，更新 `SHA256SUMS.txt` 与 `BUILDINFO.txt`；
 - 不在 issue 或日志中粘贴 token、API key、roster key 或数据库密码。
 
@@ -496,7 +496,7 @@ macOS / Windows / Linux，以及系统版本。
 - GitHub Issues：[TechWander/GroveFS-Client/issues](https://github.com/TechWander/GroveFS-Client/issues)
 - Gitee Issues：[techwanderer/grovefs-client/issues](https://gitee.com/techwanderer/grovefs-client/issues)
 - GroveFS 主项目：[GitHub](https://github.com/TechWander/GroveFS) · [Gitee](https://gitee.com/techwanderer/grovefs)
-- 完整使用手册：[`docs/usage.html`](docs/usage.html)
+- 完整使用手册：[`docs/usage.zh.md`](docs/usage.zh.md)
 
 ## 许可证
 

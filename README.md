@@ -9,7 +9,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/TechWander/GroveFS-Client?style=social)](https://github.com/TechWander/GroveFS-Client/stargazers)
 [![Gitee stars](https://img.shields.io/gitee/stars/techwanderer/grovefs-client?style=social)](https://gitee.com/techwanderer/grovefs-client/stargazers)
 
-[中文](README.zh.md) · [Full usage guide](docs/usage.html) · [GroveFS main project](https://github.com/TechWander/GroveFS) · [GitHub Issues](https://github.com/TechWander/GroveFS-Client/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs-client/issues)
+[中文](README.zh.md) · [Full usage guide](docs/usage.md) · [GroveFS main project](https://github.com/TechWander/GroveFS) · [GitHub Issues](https://github.com/TechWander/GroveFS-Client/issues) · [Gitee Issues](https://gitee.com/techwanderer/grovefs-client/issues)
 
 > **Native macOS and Windows clients for GroveFS: mount remote views like local directories without keeping authoritative metadata or file data on the client.**
 
@@ -22,7 +22,7 @@
 
 Both clients speak the same GroveFS server protocol: `meta-server` serves the authoritative view tree and `data-server` serves file bytes. Clients do not run a local metadata database, do not keep `blocks/`, and do not require NFS.
 
-See the self-contained [`docs/usage.html`](docs/usage.html) for every flag, admission gates, view kinds, and troubleshooting details.
+See the [`docs/usage.md`](docs/usage.md) (English) / [`docs/usage.zh.md`](docs/usage.zh.md) (中文) for every flag, admission gates, view kinds, and troubleshooting details.
 
 ## Why grovefs-client
 
@@ -454,8 +454,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 When contributing:
 
 - Keep Chinese and English documentation in sync;
-- Update `docs/usage.html`, `mac/README.md`, and `win/README.md` when CLI or protocol behavior changes;
-- Update test counts in the root README, `docs/usage.html`, and `win/README.md` when tests are added or removed;
+- Update `docs/usage.md` and its Chinese counterpart `docs/usage.zh.md`, `mac/README.md`, and `win/README.md` when CLI or protocol behavior changes;
+- Update test counts in the root README, `docs/usage.md`/`docs/usage.zh.md`, and `win/README.md` when tests are added or removed;
 - Rebuild `dist/` and update `SHA256SUMS.txt` and `BUILDINFO.txt` for mount or handshake changes;
 - Never paste tokens, API keys, roster keys, or database passwords into issues or logs.
 
@@ -494,7 +494,7 @@ Include the mount banner, error messages, and relevant server logs.
 - GitHub Issues: [TechWander/GroveFS-Client/issues](https://github.com/TechWander/GroveFS-Client/issues)
 - Gitee Issues: [techwanderer/grovefs-client/issues](https://gitee.com/techwanderer/grovefs-client/issues)
 - GroveFS main project: [GitHub](https://github.com/TechWander/GroveFS) · [Gitee](https://gitee.com/techwanderer/grovefs)
-- Full usage guide: [`docs/usage.html`](docs/usage.html)
+- Full usage guide: [`docs/usage.md`](docs/usage.md) ([中文](docs/usage.zh.md))
 
 ## License
 
